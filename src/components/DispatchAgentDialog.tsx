@@ -2,6 +2,7 @@
 
 import { useEffect, useState } from "react";
 import type { TaskModel } from "@/lib/derive";
+import { plannerActions } from "@/lib/store";
 import type { Subtask } from "@/lib/types";
 
 type EffortLevel = "low" | "medium" | "high" | "xhigh" | "max";
@@ -321,6 +322,9 @@ export function DispatchAgentDialog({ task, subtask, onClose, onDispatched }: Pr
   const [modelId, setModelId] = useState<string>(initResolved.modelId);
   const [effort, setEffort] = useState<"" | EffortLevel>(initResolved.effort);
   const [extraPrompt, setExtraPrompt] = useState("");
+  const [editingBg, setEditingBg] = useState(false);
+  const [bgDraft, setBgDraft] = useState(task.lineBackground);
+  const [savingBg, setSavingBg] = useState(false);
 
   // Popover toggles
   const [openMenu, setOpenMenu] = useState<"none" | "project" | "branch">("none");
@@ -511,8 +515,28 @@ export function DispatchAgentDialog({ task, subtask, onClose, onDispatched }: Pr
     }
   };
 
+  const handleSaveBackground = async (): Promise<boolean> => {
+    if (savingBg) return false;
+    const trimmedNext = bgDraft.trim();
+    const trimmedCurrent = task.lineBackground.trim();
+    if (trimmedNext === trimmedCurrent) {
+      setEditingBg(false);
+      return true;
+    }
+    setSavingBg(true);
+    setError(null);
+    const res = await plannerActions.setLineBackground(task.lineId, bgDraft);
+    setSavingBg(false);
+    if (!res.ok) {
+      setError(res.error ?? "保存项目背景失败");
+      return false;
+    }
+    setEditingBg(false);
+    return true;
+  };
+
   const handleDispatch = async (surface: LaunchSurface) => {
-    if (submittingSurface) return;
+    if (submittingSurface || savingBg) return;
     if (!trimmedPath) {
       setError("请选择项目或输入项目地址");
       return;
@@ -521,6 +545,13 @@ export function DispatchAgentDialog({ task, subtask, onClose, onDispatched }: Pr
     setSubmittingSurface(surface);
     setError(null);
     try {
+      if (editingBg && bgDraft.trim() !== task.lineBackground.trim()) {
+        const bgRes = await plannerActions.setLineBackground(task.lineId, bgDraft);
+        if (!bgRes.ok) {
+          throw new Error(bgRes.error ?? "保存项目背景失败，已取消派发");
+        }
+        setEditingBg(false);
+      }
       const resolvedBranch = activeBranches.some((b) => b.branch === branch.trim())
         ? branch.trim()
         : (activeBranches[0]?.branch ?? branch.trim());
@@ -614,9 +645,12 @@ export function DispatchAgentDialog({ task, subtask, onClose, onDispatched }: Pr
     <div
       className="fixed inset-0 z-50 flex items-center justify-center bg-[rgba(15,23,42,.32)] p-4 backdrop-blur-[1px]"
       onKeyDown={(e) => {
-        if (e.key === "Escape" && !submittingSurface) {
+        if (e.key === "Escape" && !submittingSurface && !savingBg) {
           if (openMenu !== "none") {
             setOpenMenu("none");
+          } else if (editingBg) {
+            setBgDraft(task.lineBackground);
+            setEditingBg(false);
           } else {
             onClose();
           }
@@ -626,14 +660,14 @@ export function DispatchAgentDialog({ task, subtask, onClose, onDispatched }: Pr
         }
       }}
       onClick={(e) => {
-        if (e.target === e.currentTarget && !submittingSurface) onClose();
+        if (e.target === e.currentTarget && !submittingSurface && !savingBg) onClose();
       }}
     >
       <div
         role="dialog"
         aria-modal="true"
         aria-labelledby="dispatch-agent-title"
-        className="w-full max-w-[496px] rounded-2xl border border-[#E5E7EB] bg-white p-5 shadow-[0_24px_64px_rgba(15,23,42,.2)]"
+        className="max-h-[92vh] w-full max-w-[496px] overflow-y-auto rounded-2xl border border-[#E5E7EB] bg-white p-5 shadow-[0_24px_64px_rgba(15,23,42,.2)]"
         onClick={() => {
           if (openMenu !== "none") setOpenMenu("none");
         }}
@@ -655,7 +689,7 @@ export function DispatchAgentDialog({ task, subtask, onClose, onDispatched }: Pr
           </div>
           <button
             type="button"
-            disabled={!!submittingSurface}
+            disabled={!!submittingSurface || savingBg}
             onClick={onClose}
             aria-label="关闭"
             className="flex size-7 flex-none items-center justify-center rounded-lg text-base text-[#6B7280] transition-colors hover:bg-[#F3F4F6] hover:text-[#111318]"
@@ -991,7 +1025,81 @@ export function DispatchAgentDialog({ task, subtask, onClose, onDispatched }: Pr
             </div>
           )}
 
-          {/* Row 2: Optional Extra Note */}
+          {/* Row 2: Workline Project Background (auto-attached to prompt) */}
+          <div className="flex flex-col gap-1.5">
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex min-w-0 items-center gap-1.5">
+                <span className="truncate text-xs font-medium text-[#6B7280]">
+                  项目背景（{task.lineName}）
+                </span>
+                {task.lineBackground && !editingBg && (
+                  <span className="flex-none rounded bg-[#EEF3FF] px-1.5 py-0.5 text-[10px] font-medium text-accent">
+                    自动传入
+                  </span>
+                )}
+              </div>
+              {!editingBg && (
+                <button
+                  type="button"
+                  disabled={!!submittingSurface}
+                  onClick={() => {
+                    setBgDraft(task.lineBackground);
+                    setEditingBg(true);
+                  }}
+                  className="flex-none rounded px-1.5 py-0.5 text-[11px] font-medium text-[#4B5563] transition-colors hover:bg-[#F3F4F6] hover:text-[#111318]"
+                >
+                  {task.lineBackground ? "编辑" : "+ 添加"}
+                </button>
+              )}
+            </div>
+            {editingBg ? (
+              <div className="flex flex-col gap-2 rounded-xl border border-[#D1D5DB] bg-[#FAFAFB] p-2.5">
+                <textarea
+                  autoFocus
+                  rows={3}
+                  disabled={!!submittingSurface || savingBg}
+                  value={bgDraft}
+                  onChange={(e) => setBgDraft(e.target.value)}
+                  placeholder="填写该工作线的项目背景、技术栈或约束，保存后将在派发 Agent 时自动传入…"
+                  className="w-full resize-y rounded-lg border border-[#E5E7EB] bg-white px-2.5 py-1.5 text-xs leading-relaxed text-[#111318] placeholder:text-[#9CA3AF] focus:border-[#9CA3AF] focus:outline-none"
+                />
+                <div className="flex items-center justify-end gap-1.5">
+                  <button
+                    type="button"
+                    disabled={savingBg}
+                    onClick={() => {
+                      setBgDraft(task.lineBackground);
+                      setEditingBg(false);
+                    }}
+                    className="rounded-md px-2 py-1 text-xs text-[#6B7280] hover:bg-[#EFEFF2] hover:text-[#111318]"
+                  >
+                    取消
+                  </button>
+                  <button
+                    type="button"
+                    disabled={savingBg || !!submittingSurface}
+                    onClick={() => void handleSaveBackground()}
+                    className="rounded-md bg-[#111318] px-2.5 py-1 text-xs font-medium text-white hover:bg-[#232730] disabled:opacity-50"
+                  >
+                    {savingBg ? "保存中…" : "保存背景"}
+                  </button>
+                </div>
+              </div>
+            ) : task.lineBackground ? (
+              <div
+                title={task.lineBackground}
+                className="rounded-xl border border-[#E5E7EB] bg-[#FAFAFB] px-3 py-2 text-xs leading-relaxed text-[#374151]"
+              >
+                <p className="m-0 line-clamp-2 whitespace-pre-line">{task.lineBackground}</p>
+              </div>
+            ) : (
+              <p className="m-0 rounded-xl border border-dashed border-[#E5E7EB] bg-[#FAFAFB] px-3 py-2 text-xs text-[#9CA3AF]">
+                尚未设置工作线项目背景，点击右上角「+ 添加」即可在派发时自动附带给 Agent。
+              </p>
+            )}
+          </div>
+
+          {/* Row 3: Optional Extra Note */}
           <div className="flex flex-col gap-1.5">
             <span className="text-xs font-medium text-[#6B7280]">补充说明 [可选]</span>
             <div className="flex h-10 items-center gap-2 rounded-xl border border-[#E5E7EB] bg-white px-3 focus-within:border-[#9CA3AF]">
@@ -1183,7 +1291,7 @@ export function DispatchAgentDialog({ task, subtask, onClose, onDispatched }: Pr
           <div className="grid grid-cols-2 gap-2.5 pt-1">
             <button
               type="button"
-              disabled={!!submittingSurface || !trimmedPath}
+              disabled={!!submittingSurface || savingBg || !trimmedPath}
               onClick={() => void handleDispatch("terminal")}
               className="flex h-10 items-center justify-center gap-2 rounded-xl border border-[#E2E4E9] bg-white px-3 text-[13px] font-medium text-[#111318] transition-colors hover:bg-[#F7F8FA] disabled:opacity-50"
             >
@@ -1197,7 +1305,7 @@ export function DispatchAgentDialog({ task, subtask, onClose, onDispatched }: Pr
 
             <button
               type="button"
-              disabled={!!submittingSurface || !trimmedPath}
+              disabled={!!submittingSurface || savingBg || !trimmedPath}
               onClick={() => void handleDispatch("chat")}
               className="flex h-10 items-center justify-center gap-2 rounded-xl bg-[#111318] px-3 text-[13px] font-medium text-white transition-colors hover:bg-[#232730] disabled:opacity-50"
             >

@@ -17,7 +17,8 @@ export interface NewTaskInput {
 }
 
 export type PlannerOperation =
-  | { op: "addLine"; id?: string; name: string; lead: string }
+  | { op: "addLine"; id?: string; name: string; lead: string; background?: string }
+  | { op: "setLineBackground"; lineId: string; background: string }
   | {
       op: "addTask";
       id?: string;
@@ -92,7 +93,8 @@ export function validatePlannerData(
       !isNonEmptyString(item.id) ||
       typeof item.name !== "string" ||
       typeof item.color !== "string" ||
-      typeof item.lead !== "string"
+      typeof item.lead !== "string" ||
+      (item.background !== undefined && typeof item.background !== "string")
     ) {
       return { ok: false, error: `lines[${i}] 缺少必要字段` };
     }
@@ -100,11 +102,14 @@ export function validatePlannerData(
       return { ok: false, error: `工作线 ID 重复: ${item.id}` };
     }
     lineIds.add(item.id);
+    const background =
+      typeof item.background === "string" ? item.background.trim() : "";
     lines.push({
       id: item.id,
       name: item.name,
       color: item.color,
       lead: item.lead,
+      ...(background ? { background } : {}),
     });
   }
 
@@ -180,8 +185,11 @@ export function isValidPlannerOperation(value: unknown): value is PlannerOperati
       return (
         (v.id === undefined || isNonEmptyString(v.id)) &&
         typeof v.name === "string" &&
-        typeof v.lead === "string"
+        typeof v.lead === "string" &&
+        (v.background === undefined || typeof v.background === "string")
       );
+    case "setLineBackground":
+      return isNonEmptyString(v.lineId) && typeof v.background === "string";
     case "addTask":
       return (
         (v.id === undefined || isNonEmptyString(v.id)) &&
@@ -249,6 +257,7 @@ export function applyPlannerOperation(
         return { next: data, changed: false, createdId: id };
       }
       const lead = operation.lead.trim() || "我";
+      const background = operation.background?.trim() ?? "";
       const used = new Set(data.lines.map((l) => l.color));
       const color =
         LINE_COLORS.find((c) => !used.has(c)) ??
@@ -256,11 +265,31 @@ export function applyPlannerOperation(
       return {
         next: {
           ...data,
-          lines: [...data.lines, { id, name, lead, color }],
+          lines: [
+            ...data.lines,
+            { id, name, lead, color, ...(background ? { background } : {}) },
+          ],
         },
         changed: true,
         createdId: id,
       };
+    }
+
+    case "setLineBackground": {
+      const nextBg = operation.background.trim();
+      let changed = false;
+      const lines = data.lines.map((l) => {
+        if (l.id !== operation.lineId) return l;
+        const prevBg = l.background?.trim() ?? "";
+        if (prevBg === nextBg) return l;
+        changed = true;
+        if (nextBg) {
+          return { ...l, background: nextBg };
+        }
+        const rest = { id: l.id, name: l.name, color: l.color, lead: l.lead };
+        return rest;
+      });
+      return { next: changed ? { ...data, lines } : data, changed };
     }
 
     case "addTask": {
@@ -435,17 +464,31 @@ export function applyPlannerOperation(
       const checked = validatePlannerData(operation.data);
       if (!checked.ok) return { next: data, changed: false };
       const existingLineIds = new Set(data.lines.map((l) => l.id));
+      const incomingBgById = new Map<string, string>();
+      for (const l of checked.data.lines) {
+        if (l.background?.trim()) {
+          incomingBgById.set(l.id, l.background.trim());
+        }
+      }
+      let bgFilled = false;
+      const updatedExistingLines = data.lines.map((l) => {
+        if (l.background?.trim()) return l;
+        const incomingBg = incomingBgById.get(l.id);
+        if (!incomingBg) return l;
+        bgFilled = true;
+        return { ...l, background: incomingBg };
+      });
       const addedLines = checked.data.lines.filter(
         (l) => !existingLineIds.has(l.id),
       );
-      const mergedLines = [...data.lines, ...addedLines];
+      const mergedLines = [...updatedExistingLines, ...addedLines];
       const validLineIds = new Set(mergedLines.map((l) => l.id));
 
       const existingTaskIds = new Set(data.tasks.map((t) => t.id));
       const addedTasks = checked.data.tasks.filter(
         (t) => !existingTaskIds.has(t.id) && validLineIds.has(t.lineId),
       );
-      if (addedLines.length === 0 && addedTasks.length === 0) {
+      if (!bgFilled && addedLines.length === 0 && addedTasks.length === 0) {
         return { next: data, changed: false };
       }
       return {

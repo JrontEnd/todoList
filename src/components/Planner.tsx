@@ -6,6 +6,7 @@ import { addDays, formatMD, startOfWeek } from "@/lib/dates";
 import { plannerActions, usePlanner, usePlannerSync } from "@/lib/store";
 import { useToday } from "@/lib/useToday";
 import { BoardView } from "./BoardView";
+import { LineBackgroundDialog } from "./LineBackgroundDialog";
 import { ListView } from "./ListView";
 import { NewTaskDialog } from "./NewTaskDialog";
 import { TaskDetail } from "./TaskDetail";
@@ -27,6 +28,7 @@ export default function Planner() {
   const [view, setView] = useState<ViewKey>("board");
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [creating, setCreating] = useState(false);
+  const [editingLineId, setEditingLineId] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const importInputRef = useRef<HTMLInputElement>(null);
 
@@ -41,6 +43,9 @@ export default function Planner() {
 
   const { lines, tasks } = buildModel(data);
   const selected = tasks.find((t) => t.id === selectedId) ?? tasks[0] ?? null;
+  const editingLine = editingLineId
+    ? (lines.find((l) => l.id === editingLineId) ?? null)
+    : null;
   const weekStart = startOfWeek(today);
 
   const handleImportFile = async (file: File) => {
@@ -105,14 +110,26 @@ export default function Planner() {
           <span className="text-faint">暂无工作线</span>
         ) : (
           lines.map((l) => (
-            <span
+            <button
               key={l.id}
-              className="inline-flex items-center gap-1.5 rounded-full border border-edge bg-white px-2.5 py-1.5"
+              type="button"
+              onClick={() => setEditingLineId(l.id)}
+              title={
+                l.background
+                  ? `项目背景：${l.background}\n点击编辑`
+                  : "点击编辑该工作线的项目背景"
+              }
+              className="inline-flex items-center gap-1.5 rounded-full border border-edge bg-white px-2.5 py-1.5 text-left transition-colors hover:border-[#C4C9D2] hover:bg-panel"
             >
               <ColorDot color={l.color} />
-              {l.name}
+              <span>{l.name}</span>
               <span className="text-muted">{l.openCount} 项未完</span>
-            </span>
+              {l.background && (
+                <span className="rounded-full bg-[#EEF3FF] px-1.5 py-0.5 text-[11px] font-medium text-accent">
+                  背景
+                </span>
+              )}
+            </button>
           ))
         )}
 
@@ -230,6 +247,7 @@ export default function Planner() {
               tasks={tasks}
               selectedId={selected?.id ?? null}
               onSelect={setSelectedId}
+              onEditLineBackground={setEditingLineId}
             />
           )}
           {view === "list" && (
@@ -242,10 +260,16 @@ export default function Planner() {
               today={today}
               selectedId={selected?.id ?? null}
               onSelect={setSelectedId}
+              onEditLineBackground={setEditingLineId}
             />
           )}
         </main>
-        <TaskDetail key={selected?.id ?? "none"} task={selected} onNotice={setNotice} />
+        <TaskDetail
+          key={selected?.id ?? "none"}
+          task={selected}
+          onNotice={setNotice}
+          onEditLineBackground={setEditingLineId}
+        />
       </div>
 
       {creating && (
@@ -256,6 +280,18 @@ export default function Planner() {
           onCreated={(id) => {
             setSelectedId(id);
             setCreating(false);
+          }}
+        />
+      )}
+
+      {editingLine && (
+        <LineBackgroundDialog
+          key={editingLine.id}
+          line={editingLine}
+          onClose={() => setEditingLineId(null)}
+          onSaved={(message) => {
+            setEditingLineId(null);
+            setNotice(message);
           }}
         />
       )}

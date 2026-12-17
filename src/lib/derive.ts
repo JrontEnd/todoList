@@ -7,6 +7,7 @@ export interface TaskModel extends Task {
   total: number;
   color: string;
   lineName: string;
+  lineBackground: string;
 }
 
 export interface LineModel extends Line {
@@ -52,7 +53,13 @@ export function buildModel(data: PlannerData): PlannerModel {
     const line = lineById.get(t.lineId);
     if (!line) return [];
     return [
-      { ...t, ...taskProgress(t), color: line.color, lineName: line.name },
+      {
+        ...t,
+        ...taskProgress(t),
+        color: line.color,
+        lineName: line.name,
+        lineBackground: line.background?.trim() ?? "",
+      },
     ];
   });
   const lines: LineModel[] = data.lines.map((l) => {

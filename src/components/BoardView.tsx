@@ -16,9 +16,16 @@ interface Props {
   tasks: TaskModel[];
   selectedId: string | null;
   onSelect: (id: string) => void;
+  onEditLineBackground?: (lineId: string) => void;
 }
 
-export function BoardView({ lines, tasks, selectedId, onSelect }: Props) {
+export function BoardView({
+  lines,
+  tasks,
+  selectedId,
+  onSelect,
+  onEditLineBackground,
+}: Props) {
   const [expanded, setExpanded] = useState<Record<string, boolean>>({});
   const [addingLine, setAddingLine] = useState(false);
   const [draggingId, setDraggingId] = useState<string | null>(null);
@@ -58,14 +65,36 @@ export function BoardView({ lines, tasks, selectedId, onSelect }: Props) {
           {lines.map((line) => (
             <Fragment key={line.id}>
               <div className="flex flex-col gap-2 border-b border-edge-soft bg-white p-3.5">
-                <div className="flex items-center gap-2 text-sm font-semibold">
-                  <ColorDot color={line.color} size={10} square />
-                  {line.name}
+                <div className="flex items-center justify-between gap-1.5">
+                  <div className="flex min-w-0 items-center gap-2 text-sm font-semibold">
+                    <ColorDot color={line.color} size={10} square />
+                    <span className="truncate">{line.name}</span>
+                  </div>
+                  {onEditLineBackground && (
+                    <button
+                      type="button"
+                      onClick={() => onEditLineBackground(line.id)}
+                      title={line.background ? "编辑项目背景" : "添加项目背景"}
+                      className="flex-none rounded-md px-1.5 py-0.5 text-[11px] font-medium text-muted transition-colors hover:bg-panel hover:text-accent"
+                    >
+                      {line.background ? "编辑背景" : "+ 背景"}
+                    </button>
+                  )}
                 </div>
                 <ProgressBar pct={line.pct} color={line.color} label={`${line.name}完成度`} />
                 <span className="text-xs text-muted">
                   完成 {line.pct}% · 负责人 {line.lead}
                 </span>
+                {line.background && (
+                  <button
+                    type="button"
+                    onClick={() => onEditLineBackground?.(line.id)}
+                    title={line.background}
+                    className="mt-0.5 rounded-lg border border-edge-soft bg-panel px-2 py-1.5 text-left text-[11px] leading-[1.45] text-ink-2 transition-colors hover:border-[#C4C9D2] hover:bg-[#F3F5F8]"
+                  >
+                    <span className="line-clamp-2 whitespace-pre-line">{line.background}</span>
+                  </button>
+                )}
               </div>
               {STATUS_ORDER.map((status) => {
                 const key = `${line.id}:${status}`;

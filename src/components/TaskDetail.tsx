@@ -11,15 +11,16 @@ import { ColorDot, ProgressBar, SubtaskCheck, SubtaskText } from "./ui";
 export function TaskDetail({
   task,
   onNotice,
+  onEditLineBackground,
 }: {
   task: TaskModel | null;
   onNotice?: (message: string) => void;
+  onEditLineBackground?: (lineId: string) => void;
 }) {
   const [draft, setDraft] = useState("");
-  const [dispatching, setDispatching] = useState<{
-    task: TaskModel;
-    subtask?: Subtask;
-  } | null>(null);
+  const [dispatchTarget, setDispatchTarget] = useState<
+    { kind: "task" } | { kind: "subtask"; subId: string } | null
+  >(null);
 
   if (!task) {
     return (
@@ -39,6 +40,14 @@ export function TaskDetail({
     setDraft("");
   };
 
+  const dispatchSubtask: Subtask | undefined =
+    dispatchTarget?.kind === "subtask"
+      ? task.subtasks.find((s) => s.id === dispatchTarget.subId)
+      : undefined;
+  const showDispatchDialog =
+    dispatchTarget !== null &&
+    (dispatchTarget.kind === "task" || dispatchSubtask !== undefined);
+
   return (
     <aside
       aria-label="任务详情"
@@ -46,8 +55,26 @@ export function TaskDetail({
     >
       <div className="flex items-center gap-2 text-xs text-muted">
         <ColorDot color={task.color} />
-        {task.lineName}
-        <span className="ml-auto rounded-md bg-edge-soft px-2 py-[3px] text-ink-2">
+        <span className="truncate">{task.lineName}</span>
+        {onEditLineBackground && (
+          <button
+            type="button"
+            onClick={() => onEditLineBackground(task.lineId)}
+            title={
+              task.lineBackground
+                ? `项目背景：${task.lineBackground}\n点击编辑`
+                : "为所属工作线添加项目背景（派发 Agent 时自动传入）"
+            }
+            className={`flex-none rounded-md px-1.5 py-0.5 text-[11px] font-medium transition-colors ${
+              task.lineBackground
+                ? "bg-[#EEF3FF] text-accent hover:bg-[#DFE9FF]"
+                : "text-muted hover:bg-panel hover:text-ink"
+            }`}
+          >
+            {task.lineBackground ? "项目背景" : "+ 背景"}
+          </button>
+        )}
+        <span className="ml-auto flex-none rounded-md bg-edge-soft px-2 py-[3px] text-ink-2">
           {STATUS_LABEL[task.status]}
         </span>
       </div>
@@ -55,7 +82,7 @@ export function TaskDetail({
         <h2 className="m-0 text-lg leading-[1.35] font-bold">{task.title}</h2>
         <button
           type="button"
-          onClick={() => setDispatching({ task })}
+          onClick={() => setDispatchTarget({ kind: "task" })}
           className="flex-none rounded-lg bg-accent px-2.5 py-1.5 text-xs font-semibold text-white hover:bg-accent-ink"
         >
           派发 Agent
@@ -94,7 +121,7 @@ export function TaskDetail({
               <button
                 type="button"
                 title={`派发子任务「${s.title}」给 Orca Agent`}
-                onClick={() => setDispatching({ task, subtask: s })}
+                onClick={() => setDispatchTarget({ kind: "subtask", subId: s.id })}
                 className="ml-auto flex-none rounded-md border border-accent/35 bg-[#EEF3FF] px-2 py-1 text-[11px] font-semibold text-accent hover:bg-[#DFE9FF]"
               >
                 派发
@@ -169,13 +196,13 @@ export function TaskDetail({
         删除任务
       </button>
 
-      {dispatching && (
+      {showDispatchDialog && (
         <DispatchAgentDialog
-          task={dispatching.task}
-          subtask={dispatching.subtask}
-          onClose={() => setDispatching(null)}
+          task={task}
+          subtask={dispatchSubtask}
+          onClose={() => setDispatchTarget(null)}
           onDispatched={(summary) => {
-            setDispatching(null);
+            setDispatchTarget(null);
             onNotice?.(summary);
             void plannerActions.refreshFromServer();
           }}

@@ -44,6 +44,8 @@ export interface Line {
   name: string;
   color: string;
   lead: string;
+  /** 工作线 / 项目背景说明，派发 Agent 时会自动附带 */
+  background?: string;
 }
 
 export interface PlannerData {

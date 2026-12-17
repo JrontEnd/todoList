@@ -670,7 +670,21 @@ export async function listInstalledAgents(): Promise<OrcaAgentOption[]> {
   return FALLBACK_AGENTS;
 }
 
-function buildAgentPrompt(
+function appendProjectBackground(lines: string[], background?: string) {
+  const trimmed = background?.trim();
+  if (!trimmed) return;
+  const bgLines = trimmed.split(/\r?\n/);
+  if (bgLines.length === 1) {
+    lines.push(`- 项目背景：${bgLines[0]}`);
+  } else {
+    lines.push(`- 项目背景：`);
+    for (const row of bgLines) {
+      lines.push(row ? `  ${row}` : "");
+    }
+  }
+}
+
+export function buildAgentPrompt(
   task: TaskModel,
   subtask?: Subtask,
   extraPrompt?: string,
@@ -682,9 +696,12 @@ function buildAgentPrompt(
       `- 当前目标子任务：${subtask.title}`,
       `- 所属父任务：${task.title}`,
       `- 所属工作线：${task.lineName}`,
+    ];
+    appendProjectBackground(lines, task.lineBackground);
+    lines.push(
       `- 父任务进度：${STATUS_LABEL[task.status]}（${task.doneCount}/${task.total} 子任务，${task.pct}%）`,
       `- 计划时间：${task.start} 至 ${task.end}`,
-    ];
+    );
     if (task.subtasks.length > 1) {
       lines.push(`- 完整子任务上下文：`);
       for (const s of task.subtasks) {
@@ -704,9 +721,12 @@ function buildAgentPrompt(
     `请帮我推进以下 TodoList 任务：`,
     `- 任务标题：${task.title}`,
     `- 所属工作线：${task.lineName}`,
+  ];
+  appendProjectBackground(lines, task.lineBackground);
+  lines.push(
     `- 当前状态：${STATUS_LABEL[task.status]}（进度 ${task.pct}%）`,
     `- 计划时间：${task.start} 至 ${task.end}`,
-  ];
+  );
   if (task.subtasks.length > 0) {
     lines.push(`- 子任务清单：`);
     for (const sub of task.subtasks) {

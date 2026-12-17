@@ -18,6 +18,7 @@ interface Props {
   today: string;
   selectedId: string | null;
   onSelect: (id: string) => void;
+  onEditLineBackground?: (lineId: string) => void;
 }
 
 interface DragSession {
@@ -57,7 +58,14 @@ const MOVE_THRESHOLD_PX = 4;
 const AUTO_SCROLL_EDGE_PX = 36;
 const AUTO_SCROLL_MAX_STEP_PX = 12;
 
-export function TimelineView({ lines, tasks, today, selectedId, onSelect }: Props) {
+export function TimelineView({
+  lines,
+  tasks,
+  today,
+  selectedId,
+  onSelect,
+  onEditLineBackground,
+}: Props) {
   const scrollRef = useRef<HTMLDivElement>(null);
   const sessionRef = useRef<DragSession | null>(null);
   const cleanupRef = useRef<(() => void) | null>(null);
@@ -386,10 +394,27 @@ export function TimelineView({ lines, tasks, today, selectedId, onSelect }: Prop
                 <div className="flex items-center gap-2 border-b border-edge-soft bg-[#F7F8FA] px-3.5 py-2 text-[13px] font-semibold">
                   <span
                     aria-hidden="true"
-                    className="size-2.5 rounded-[3px]"
+                    className="size-2.5 flex-none rounded-[3px]"
                     style={{ background: line.color }}
                   />
-                  {line.name}
+                  <span className="flex-none">{line.name}</span>
+                  {line.background && (
+                    <span
+                      title={line.background}
+                      className="min-w-0 truncate text-xs font-normal text-muted"
+                    >
+                      · {line.background.replace(/\s+/g, " ")}
+                    </span>
+                  )}
+                  {onEditLineBackground && (
+                    <button
+                      type="button"
+                      onClick={() => onEditLineBackground(line.id)}
+                      className="ml-auto flex-none rounded-md px-2 py-0.5 text-xs font-medium text-muted transition-colors hover:bg-white hover:text-accent"
+                    >
+                      {line.background ? "编辑背景" : "+ 项目背景"}
+                    </button>
+                  )}
                 </div>
                 {own.length === 0 && (
                   <div className="border-b border-edge-soft px-3.5 py-2.5 text-xs text-muted">

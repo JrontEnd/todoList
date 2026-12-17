@@ -38,6 +38,7 @@ interface ServerStoreResponse {
   filePath: string;
   backupCount: number;
   snapshotCount: number;
+  backgroundsRevision?: number;
   recoveredFromBackup?: string;
 }
 
@@ -62,6 +63,7 @@ let bootstrapped = false;
 let pendingMutations = 0;
 let mutationChain: Promise<void> = Promise.resolve();
 let unsyncedLocalDirty = false;
+let syncedBackgroundsRev = 0;
 let pollTimer: number | null = null;
 let focusAttached = false;
 
@@ -120,6 +122,7 @@ function getServerSyncSnapshot(): PlannerSyncState {
 
 function applyServerResponse(res: ServerStoreResponse, forceReplaceData: boolean) {
   const serverRev = res.envelope.revision;
+  const serverBgRev = res.backgroundsRevision ?? 0;
   const shouldReplace =
     forceReplaceData || (pendingMutations === 0 && !unsyncedLocalDirty);
 
@@ -128,6 +131,8 @@ function applyServerResponse(res: ServerStoreResponse, forceReplaceData: boolean
     writeLocalMirror(res.envelope.data);
     notifyData();
   }
+
+  syncedBackgroundsRev = serverBgRev;
 
   try {
     window.localStorage.setItem(SYNCED_REV_KEY, String(serverRev));
@@ -235,6 +240,7 @@ async function pollFromServer() {
     const serverRes = await fetchServerStore();
     if (
       serverRes.envelope.revision !== syncState.revision ||
+      (serverRes.backgroundsRevision ?? 0) !== syncedBackgroundsRev ||
       syncState.status !== "synced"
     ) {
       applyServerResponse(serverRes, false);
@@ -296,10 +302,15 @@ function subscribeSync(listener: () => void): () => void {
   };
 }
 
-function dispatchOperation(op: PlannerOperation): string | undefined {
+function dispatchOperationWithAck(op: PlannerOperation): {
+  createdId?: string;
+  settled: Promise<{ ok: boolean; error?: string }>;
+} {
   const current = getSnapshot();
   const applied = applyPlannerOperation(current, op);
-  if (!applied.changed) return applied.createdId;
+  if (!applied.changed) {
+    return { createdId: applied.createdId, settled: Promise.resolve({ ok: true }) };
+  }
 
   cache = applied.next;
   writeLocalMirror(applied.next);
@@ -308,26 +319,35 @@ function dispatchOperation(op: PlannerOperation): string | undefined {
   pendingMutations += 1;
   setSyncState({ status: "saving", error: null });
 
-  mutationChain = mutationChain
-    .then(async () => {
-      const serverRes = await postOperation(op);
-      pendingMutations = Math.max(0, pendingMutations - 1);
-      unsyncedLocalDirty = false;
-      applyServerResponse(serverRes, false);
-    })
-    .catch((err) => {
-      pendingMutations = Math.max(0, pendingMutations - 1);
-      unsyncedLocalDirty = true;
-      setSyncState({
-        status: "error",
-        error:
+  const settled = new Promise<{ ok: boolean; error?: string }>((resolve) => {
+    mutationChain = mutationChain
+      .then(async () => {
+        const serverRes = await postOperation(op);
+        pendingMutations = Math.max(0, pendingMutations - 1);
+        unsyncedLocalDirty = false;
+        applyServerResponse(serverRes, false);
+        resolve({ ok: true });
+      })
+      .catch((err) => {
+        pendingMutations = Math.max(0, pendingMutations - 1);
+        unsyncedLocalDirty = true;
+        const message =
           err instanceof Error
             ? `保存失败（本地改动已暂存）：${err.message}`
-            : "保存失败（本地改动已暂存），请点击重试同步",
+            : "保存失败（本地改动已暂存），请点击重试同步";
+        setSyncState({
+          status: "error",
+          error: message,
+        });
+        resolve({ ok: false, error: message });
       });
-    });
+  });
 
-  return applied.createdId;
+  return { createdId: applied.createdId, settled };
+}
+
+function dispatchOperation(op: PlannerOperation): string | undefined {
+  return dispatchOperationWithAck(op).createdId;
 }
 
 export function usePlanner(): PlannerData {
@@ -373,10 +393,28 @@ export const plannerActions = {
     dispatchOperation({ op: "removeTask", taskId });
   },
 
-  addLine(name: string, lead: string): string {
+  addLine(name: string, lead: string, background?: string): string {
     const id = newId("l");
-    dispatchOperation({ op: "addLine", id, name, lead });
+    const trimmedBg = background?.trim();
+    dispatchOperation({
+      op: "addLine",
+      id,
+      name,
+      lead,
+      ...(trimmedBg ? { background: trimmedBg } : {}),
+    });
     return id;
+  },
+
+  setLineBackground(
+    lineId: string,
+    background: string,
+  ): Promise<{ ok: boolean; error?: string }> {
+    return dispatchOperationWithAck({
+      op: "setLineBackground",
+      lineId,
+      background,
+    }).settled;
   },
 
   clearAll() {

@@ -23,7 +23,15 @@ export interface ReadStoreResult {
   filePath: string;
   backupCount: number;
   snapshotCount: number;
+  backgroundsRevision: number;
   recoveredFromBackup?: string;
+}
+
+interface LineBackgroundsEnvelope {
+  schemaVersion: 1;
+  revision: number;
+  updatedAt: string;
+  backgrounds: Record<string, string>;
 }
 
 export interface BackupEntry {
@@ -72,10 +80,142 @@ function storePaths(filePath: string) {
     dir,
     mainPath: resolved,
     lastGoodPath: path.join(dir, "last-good.json"),
+    lineBackgroundsPath: path.join(dir, "line-backgrounds.json"),
+    lineBackgroundsLastGoodPath: path.join(dir, "line-backgrounds.last-good.json"),
+    lineBackgroundsBackupsDir: path.join(dir, "backups", "line-backgrounds"),
     lockPath: path.join(dir, ".planner.lock"),
     backupsDir: path.join(dir, "backups"),
     snapshotsDir: path.join(dir, "backups", "snapshots"),
     corruptedDir: path.join(dir, "corrupted"),
+  };
+}
+
+function emptyLineBackgroundsEnvelope(): LineBackgroundsEnvelope {
+  return { schemaVersion: 1, revision: 0, updatedAt: "", backgrounds: {} };
+}
+
+function normalizeBackgroundsMap(raw: Record<string, unknown>): Record<string, string> {
+  const entries: Array<[string, string]> = [];
+  for (const [k, v] of Object.entries(raw)) {
+    if (k.trim() && typeof v === "string") {
+      const trimmed = v.trim();
+      if (trimmed) entries.push([k, trimmed]);
+    }
+  }
+  entries.sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
+  return Object.fromEntries(entries);
+}
+
+function parseLineBackgroundsText(raw: string): LineBackgroundsEnvelope | null {
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
+    const obj = parsed as Record<string, unknown>;
+    if (obj.schemaVersion !== 1) return null;
+    if (
+      typeof obj.revision !== "number" ||
+      !Number.isInteger(obj.revision) ||
+      obj.revision < 0
+    ) {
+      return null;
+    }
+    if (typeof obj.updatedAt !== "string") return null;
+    if (
+      !obj.backgrounds ||
+      typeof obj.backgrounds !== "object" ||
+      Array.isArray(obj.backgrounds)
+    ) {
+      return null;
+    }
+    return {
+      schemaVersion: 1,
+      revision: obj.revision,
+      updatedAt: obj.updatedAt,
+      backgrounds: normalizeBackgroundsMap(obj.backgrounds as Record<string, unknown>),
+    };
+  } catch {
+    return null;
+  }
+}
+
+async function readLineBackgroundsUnlocked(
+  filePath: string,
+): Promise<LineBackgroundsEnvelope> {
+  const { lineBackgroundsPath, lineBackgroundsLastGoodPath } = storePaths(filePath);
+  for (const candidate of [lineBackgroundsPath, lineBackgroundsLastGoodPath]) {
+    const raw = await fs.readFile(candidate, "utf8").catch(() => null);
+    if (raw === null) continue;
+    const parsed = parseLineBackgroundsText(raw);
+    if (parsed) return parsed;
+  }
+  return emptyLineBackgroundsEnvelope();
+}
+
+/**
+ * 主 planner.json 与 Orca 插件共享并严格校验 SHA-256；
+ * 写入主文件时仅保留四项基础字段，避免旧版/未改动的 Orca 插件校验失败或丢弃项目背景。
+ */
+function stripLineBackgroundsForMainStore(data: PlannerData): PlannerData {
+  return {
+    version: 1,
+    lines: data.lines.map((l) => ({
+      id: l.id,
+      name: l.name,
+      color: l.color,
+      lead: l.lead,
+    })),
+    tasks: data.tasks,
+  };
+}
+
+function hydrateLineBackgrounds(
+  data: PlannerData,
+  backgrounds: Record<string, string>,
+): PlannerData {
+  return {
+    version: 1,
+    lines: data.lines.map((l) => {
+      const bg = l.background?.trim() || backgrounds[l.id]?.trim() || "";
+      return bg
+        ? { id: l.id, name: l.name, color: l.color, lead: l.lead, background: bg }
+        : { id: l.id, name: l.name, color: l.color, lead: l.lead };
+    }),
+    tasks: data.tasks,
+  };
+}
+
+function extractLineBackgrounds(data: PlannerData): Record<string, string> {
+  const entries: Array<[string, string]> = [];
+  for (const l of data.lines) {
+    const bg = l.background?.trim() ?? "";
+    if (bg) entries.push([l.id, bg]);
+  }
+  entries.sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
+  return Object.fromEntries(entries);
+}
+
+function areBackgroundMapsEqual(
+  a: Record<string, string>,
+  b: Record<string, string>,
+): boolean {
+  const keysA = Object.keys(a);
+  const keysB = Object.keys(b);
+  if (keysA.length !== keysB.length) return false;
+  for (const key of keysA) {
+    if (a[key] !== b[key]) return false;
+  }
+  return true;
+}
+
+function hydrateEnvelope(
+  envelope: PlannerEnvelope,
+  backgrounds: Record<string, string>,
+): PlannerEnvelope {
+  const hydrated = hydrateLineBackgrounds(envelope.data, backgrounds);
+  return {
+    ...envelope,
+    checksum: computeChecksum(hydrated),
+    data: hydrated,
   };
 }
 
@@ -354,7 +494,7 @@ async function countBackups(filePath: string): Promise<{ backupCount: number; sn
 async function readStoreUnlocked(
   filePath: string,
   options: { quarantineOnCorrupt: boolean },
-): Promise<ReadStoreResult & { mainExisted: boolean; mainWasCorrupt: boolean }> {
+): Promise<Omit<ReadStoreResult, "backgroundsRevision"> & { mainExisted: boolean; mainWasCorrupt: boolean }> {
   const { mainPath } = storePaths(filePath);
   const counts = await countBackups(filePath);
 
@@ -438,12 +578,16 @@ function sanitizeLabel(label: string): string {
 export async function readPlannerStore(
   filePath = getDefaultDataFilePath(),
 ): Promise<ReadStoreResult> {
-  const res = await readStoreUnlocked(filePath, { quarantineOnCorrupt: true });
+  const [res, bgStore] = await Promise.all([
+    readStoreUnlocked(filePath, { quarantineOnCorrupt: true }),
+    readLineBackgroundsUnlocked(filePath),
+  ]);
   return {
-    envelope: res.envelope,
+    envelope: hydrateEnvelope(res.envelope, bgStore.backgrounds),
     filePath: res.filePath,
     backupCount: res.backupCount,
     snapshotCount: res.snapshotCount,
+    backgroundsRevision: bgStore.revision,
     recoveredFromBackup: res.recoveredFromBackup,
   };
 }
@@ -454,10 +598,18 @@ export async function mutatePlannerStore(
 ): Promise<ReadStoreResult & { createdId?: string }> {
   return withFileLock(filePath, async () => {
     const paths = storePaths(filePath);
-    const current = await readStoreUnlocked(filePath, { quarantineOnCorrupt: true });
+    const [current, currentBg] = await Promise.all([
+      readStoreUnlocked(filePath, { quarantineOnCorrupt: true }),
+      readLineBackgroundsUnlocked(filePath),
+    ]);
+
+    const currentHydrated = hydrateLineBackgrounds(
+      current.envelope.data,
+      currentBg.backgrounds,
+    );
 
     const { next, changed, createdId } = applyPlannerOperation(
-      current.envelope.data,
+      currentHydrated,
       operation,
     );
 
@@ -465,10 +617,11 @@ export async function mutatePlannerStore(
     const shouldHealMain = !changed && current.recoveredFromBackup !== undefined;
     if (!changed && !shouldHealMain) {
       return {
-        envelope: current.envelope,
+        envelope: hydrateEnvelope(current.envelope, currentBg.backgrounds),
         filePath: current.filePath,
         backupCount: current.backupCount,
         snapshotCount: current.snapshotCount,
+        backgroundsRevision: currentBg.revision,
         recoveredFromBackup: current.recoveredFromBackup,
         createdId,
       };
@@ -479,47 +632,83 @@ export async function mutatePlannerStore(
       throw new Error(`写入前校验失败，已中止保存: ${validated.error}`);
     }
 
+    const nextMainData = stripLineBackgroundsForMainStore(validated.data);
+    const currentMainClean = stripLineBackgroundsForMainStore(current.envelope.data);
+    const mainChanged =
+      JSON.stringify(currentMainClean) !== JSON.stringify(nextMainData) ||
+      JSON.stringify(current.envelope.data) !== JSON.stringify(nextMainData);
+
+    const nextBgMap = extractLineBackgrounds(validated.data);
+    const bgChanged = !areBackgroundMapsEqual(currentBg.backgrounds, nextBgMap);
+
     const hadContent =
       current.envelope.data.lines.length > 0 || current.envelope.data.tasks.length > 0;
     const ts = timestampSlug();
 
-    // Save pre-mutation backup whenever existing valid state is non-empty or already persisted.
-    if (current.mainExisted && !current.mainWasCorrupt) {
-      const backupFile = path.join(
-        paths.backupsDir,
-        `planner-${ts}-rev${current.envelope.revision}.json`,
-      );
-      await atomicWriteJson(backupFile, current.envelope);
-      await pruneRollingBackups(paths.backupsDir);
+    let finalMainEnvelope = current.envelope;
+    if (mainChanged || shouldHealMain) {
+      // Save pre-mutation backup whenever existing valid state is non-empty or already persisted.
+      if (current.mainExisted && !current.mainWasCorrupt) {
+        const backupFile = path.join(
+          paths.backupsDir,
+          `planner-${ts}-rev${current.envelope.revision}.json`,
+        );
+        await atomicWriteJson(backupFile, current.envelope);
+        await pruneRollingBackups(paths.backupsDir);
+      }
+
+      // Permanent non-pruned safety snapshots for high-impact operations.
+      if (hadContent && operation.op === "clearAll") {
+        const snapFile = path.join(
+          paths.snapshotsDir,
+          `planner-${ts}-rev${current.envelope.revision}-before-clear.json`,
+        );
+        await atomicWriteJson(snapFile, current.envelope);
+      } else if (hadContent && operation.op === "importMerge") {
+        const snapFile = path.join(
+          paths.snapshotsDir,
+          `planner-${ts}-rev${current.envelope.revision}-pre-import.json`,
+        );
+        await atomicWriteJson(snapFile, current.envelope);
+      }
+
+      finalMainEnvelope = mainChanged
+        ? buildEnvelope(nextMainData, current.envelope.revision + 1, new Date().toISOString())
+        : current.envelope;
+
+      await atomicWriteJson(paths.mainPath, finalMainEnvelope);
+      await atomicWriteJson(paths.lastGoodPath, finalMainEnvelope);
     }
 
-    // Permanent non-pruned safety snapshots for high-impact operations.
-    if (hadContent && operation.op === "clearAll") {
-      const snapFile = path.join(
-        paths.snapshotsDir,
-        `planner-${ts}-rev${current.envelope.revision}-before-clear.json`,
-      );
-      await atomicWriteJson(snapFile, current.envelope);
-    } else if (hadContent && operation.op === "importMerge") {
-      const snapFile = path.join(
-        paths.snapshotsDir,
-        `planner-${ts}-rev${current.envelope.revision}-pre-import.json`,
-      );
-      await atomicWriteJson(snapFile, current.envelope);
+    let finalBgEnvelope = currentBg;
+    if (bgChanged) {
+      if (
+        operation.op === "clearAll" &&
+        Object.keys(currentBg.backgrounds).length > 0
+      ) {
+        const bgSnapFile = path.join(
+          paths.lineBackgroundsBackupsDir,
+          `line-backgrounds-${ts}-rev${currentBg.revision}-before-clear.json`,
+        );
+        await atomicWriteJson(bgSnapFile, currentBg);
+      }
+
+      finalBgEnvelope = {
+        schemaVersion: 1,
+        revision: currentBg.revision + 1,
+        updatedAt: new Date().toISOString(),
+        backgrounds: nextBgMap,
+      };
+      await atomicWriteJson(paths.lineBackgroundsPath, finalBgEnvelope);
+      await atomicWriteJson(paths.lineBackgroundsLastGoodPath, finalBgEnvelope);
     }
-
-    const nextEnvelope = changed
-      ? buildEnvelope(validated.data, current.envelope.revision + 1, new Date().toISOString())
-      : current.envelope;
-
-    await atomicWriteJson(paths.mainPath, nextEnvelope);
-    await atomicWriteJson(paths.lastGoodPath, nextEnvelope);
 
     const counts = await countBackups(filePath);
     return {
-      envelope: nextEnvelope,
+      envelope: hydrateEnvelope(finalMainEnvelope, finalBgEnvelope.backgrounds),
       filePath: paths.mainPath,
       ...counts,
+      backgroundsRevision: finalBgEnvelope.revision,
       createdId,
     };
   });
