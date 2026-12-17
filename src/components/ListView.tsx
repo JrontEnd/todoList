@@ -4,7 +4,6 @@ import { Fragment, useState } from "react";
 import { subtaskSummary, type TaskModel } from "@/lib/derive";
 import { formatMD } from "@/lib/dates";
 import { plannerActions } from "@/lib/store";
-import { DEFAULT_SELECTED_ID } from "@/lib/seed";
 import { ColorDot, SubtaskCheck, SubtaskText } from "./ui";
 
 interface Props {
@@ -17,10 +16,7 @@ const th = "border-b border-edge bg-panel px-3 py-2.5 text-left font-semibold te
 const td = "border-b border-edge-soft px-3 py-2 align-middle";
 
 export function ListView({ tasks, selectedId, onSelect }: Props) {
-  const [open, setOpen] = useState<Record<string, boolean>>({
-    [DEFAULT_SELECTED_ID]: true,
-    t5: true,
-  });
+  const [open, setOpen] = useState<Record<string, boolean>>({});
 
   return (
     <div className="overflow-x-auto rounded-xl border border-edge bg-white">

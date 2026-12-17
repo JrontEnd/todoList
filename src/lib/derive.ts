@@ -20,14 +20,20 @@ export interface PlannerModel {
   tasks: TaskModel[];
 }
 
-/** 有子任务时：一个没勾为待开始，勾了一部分为进行中，全勾完为已完成。 */
+/** 有子任务时：默认按子任务推算状态，也允许通过泳道拖动显式置为「进行中」。 */
 export function taskProgress(task: Task) {
   const total = task.subtasks.length;
   const doneCount = task.subtasks.filter((s) => s.done).length;
   let status: Status;
   let pct: number;
   if (total > 0) {
-    status = doneCount === total ? "done" : doneCount > 0 ? "doing" : "todo";
+    if (doneCount === total) {
+      status = task.manualStatus === "doing" ? "doing" : "done";
+    } else if (doneCount > 0) {
+      status = "doing";
+    } else {
+      status = task.manualStatus === "doing" ? "doing" : "todo";
+    }
     pct = Math.round((doneCount / total) * 100);
   } else {
     status = task.manualStatus;

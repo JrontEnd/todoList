@@ -4,11 +4,22 @@ import { useState } from "react";
 import { subtaskSummary, type TaskModel } from "@/lib/derive";
 import { formatMD } from "@/lib/dates";
 import { plannerActions } from "@/lib/store";
-import { STATUS_LABEL, STATUS_ORDER } from "@/lib/types";
+import { STATUS_LABEL, STATUS_ORDER, type Subtask } from "@/lib/types";
+import { DispatchAgentDialog } from "./DispatchAgentDialog";
 import { ColorDot, ProgressBar, SubtaskCheck, SubtaskText } from "./ui";
 
-export function TaskDetail({ task }: { task: TaskModel | null }) {
+export function TaskDetail({
+  task,
+  onNotice,
+}: {
+  task: TaskModel | null;
+  onNotice?: (message: string) => void;
+}) {
   const [draft, setDraft] = useState("");
+  const [dispatching, setDispatching] = useState<{
+    task: TaskModel;
+    subtask?: Subtask;
+  } | null>(null);
 
   if (!task) {
     return (
@@ -40,7 +51,16 @@ export function TaskDetail({ task }: { task: TaskModel | null }) {
           {STATUS_LABEL[task.status]}
         </span>
       </div>
-      <h2 className="m-0 text-lg leading-[1.35] font-bold">{task.title}</h2>
+      <div className="flex items-start justify-between gap-2">
+        <h2 className="m-0 text-lg leading-[1.35] font-bold">{task.title}</h2>
+        <button
+          type="button"
+          onClick={() => setDispatching({ task })}
+          className="flex-none rounded-lg bg-accent px-2.5 py-1.5 text-xs font-semibold text-white hover:bg-accent-ink"
+        >
+          派发 Agent
+        </button>
+      </div>
       <div className="grid grid-cols-2 gap-2.5 text-[13px]">
         <div>
           <div className="text-xs text-muted">负责人</div>
@@ -73,9 +93,17 @@ export function TaskDetail({ task }: { task: TaskModel | null }) {
               <SubtaskText done={s.done}>{s.title}</SubtaskText>
               <button
                 type="button"
+                title={`派发子任务「${s.title}」给 Orca Agent`}
+                onClick={() => setDispatching({ task, subtask: s })}
+                className="ml-auto flex-none rounded-md border border-accent/35 bg-[#EEF3FF] px-2 py-1 text-[11px] font-semibold text-accent hover:bg-[#DFE9FF]"
+              >
+                派发
+              </button>
+              <button
+                type="button"
                 aria-label={`删除子任务「${s.title}」`}
                 onClick={() => plannerActions.removeSubtask(task.id, s.id)}
-                className="ml-auto size-7 rounded-md text-faint opacity-60 group-hover:opacity-100 hover:bg-edge-soft hover:text-ink focus-visible:opacity-100"
+                className="size-7 flex-none rounded-md text-faint opacity-60 group-hover:opacity-100 hover:bg-edge-soft hover:text-ink focus-visible:opacity-100"
               >
                 ×
               </button>
@@ -140,6 +168,19 @@ export function TaskDetail({ task }: { task: TaskModel | null }) {
       >
         删除任务
       </button>
+
+      {dispatching && (
+        <DispatchAgentDialog
+          task={dispatching.task}
+          subtask={dispatching.subtask}
+          onClose={() => setDispatching(null)}
+          onDispatched={(summary) => {
+            setDispatching(null);
+            onNotice?.(summary);
+            void plannerActions.refreshFromServer();
+          }}
+        />
+      )}
     </aside>
   );
 }

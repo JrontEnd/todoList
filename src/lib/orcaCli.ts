@@ -1,0 +1,1123 @@
+import { execFile } from "node:child_process";
+import fs from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import { promisify } from "node:util";
+import { buildModel, type TaskModel } from "./derive";
+import { expandHome, mutatePlannerStore, readPlannerStore } from "./plannerStorage";
+import { STATUS_LABEL, type Subtask } from "./types";
+
+const execFileAsync = promisify(execFile);
+
+export type EffortLevel = "low" | "medium" | "high" | "xhigh" | "max";
+export type LaunchSurface = "chat" | "terminal";
+export type BranchMode = "new" | "existing";
+
+export interface ModelFamilyOption {
+  id: string;
+  label: string;
+  efforts: EffortLevel[];
+  defaultEffort?: EffortLevel;
+  /** When present (Antigravity), maps effort -> exact CLI --model id and omits --effort. */
+  effortModelIds?: Partial<Record<EffortLevel, string>>;
+}
+
+export interface BranchOption {
+  branch: string;
+  worktreeId?: string;
+  worktreeName?: string;
+  worktreePath?: string;
+  isCurrentHead?: boolean;
+  isActive?: boolean;
+  hasWorktree: boolean;
+}
+
+export interface ProjectOption {
+  id: string;
+  name: string;
+  path: string;
+  kind: "git" | "folder";
+  isGit: boolean;
+  isActive: boolean;
+  rootWorktreeId?: string;
+  branches: BranchOption[];
+}
+
+export interface OrcaAgentOption {
+  id: string;
+  name: string;
+  installed: boolean;
+  isDefault: boolean;
+  supportsModelSelection: boolean;
+}
+
+const EFFORT_SORT_ORDER: EffortLevel[] = ["low", "medium", "high", "xhigh", "max"];
+
+export const FALLBACK_AGENTS: OrcaAgentOption[] = [
+  { id: "codex", name: "Codex", installed: false, isDefault: false, supportsModelSelection: true },
+  { id: "claude", name: "Claude", installed: false, isDefault: false, supportsModelSelection: true },
+  {
+    id: "claude-agent-teams",
+    name: "Claude Teams",
+    installed: false,
+    isDefault: false,
+    supportsModelSelection: true,
+  },
+  {
+    id: "antigravity",
+    name: "Antigravity",
+    installed: false,
+    isDefault: false,
+    supportsModelSelection: true,
+  },
+  { id: "gemini", name: "Gemini", installed: false, isDefault: false, supportsModelSelection: false },
+];
+
+export const DEFAULT_MODEL_CATALOG: Record<string, ModelFamilyOption[]> = {
+  codex: [
+    {
+      id: "gpt-6.1-sol",
+      label: "GPT-6.1-Sol",
+      efforts: ["low", "medium", "high", "xhigh"],
+      defaultEffort: "high",
+    },
+    {
+      id: "gpt-5.4",
+      label: "GPT-5.4",
+      efforts: ["low", "medium", "high", "xhigh"],
+      defaultEffort: "high",
+    },
+    {
+      id: "o3",
+      label: "o3",
+      efforts: ["low", "medium", "high"],
+      defaultEffort: "high",
+    },
+  ],
+  claude: [
+    {
+      id: "sonnet",
+      label: "Claude Sonnet",
+      efforts: ["low", "medium", "high", "xhigh", "max"],
+      defaultEffort: "high",
+    },
+    {
+      id: "opus",
+      label: "Claude Opus",
+      efforts: ["low", "medium", "high", "xhigh", "max"],
+      defaultEffort: "high",
+    },
+    {
+      id: "fable",
+      label: "Claude Fable",
+      efforts: ["low", "medium", "high", "xhigh", "max"],
+      defaultEffort: "high",
+    },
+  ],
+  "claude-agent-teams": [
+    {
+      id: "sonnet",
+      label: "Claude Sonnet",
+      efforts: ["low", "medium", "high", "xhigh", "max"],
+      defaultEffort: "high",
+    },
+    {
+      id: "opus",
+      label: "Claude Opus",
+      efforts: ["low", "medium", "high", "xhigh", "max"],
+      defaultEffort: "high",
+    },
+    {
+      id: "fable",
+      label: "Claude Fable",
+      efforts: ["low", "medium", "high", "xhigh", "max"],
+      defaultEffort: "high",
+    },
+  ],
+  antigravity: [
+    {
+      id: "gemini-4-neon",
+      label: "Gemini 4 Neon",
+      efforts: ["low", "medium", "high", "xhigh"],
+      defaultEffort: "high",
+      effortModelIds: {
+        low: "gemini-4-neon-low",
+        medium: "gemini-4-neon-medium",
+        high: "gemini-4-neon-high",
+        xhigh: "gemini-4-neon-xhigh",
+      },
+    },
+    {
+      id: "gemini-4-carbon",
+      label: "Gemini 4 Carbon",
+      efforts: ["low", "medium", "high"],
+      defaultEffort: "high",
+      effortModelIds: {
+        low: "gemini-4-carbon-low",
+        medium: "gemini-4-carbon-medium",
+        high: "gemini-4-carbon-high",
+      },
+    },
+    {
+      id: "gemini-4-hydrogen",
+      label: "Gemini 4 Hydrogen",
+      efforts: ["low", "medium", "high", "xhigh"],
+      defaultEffort: "high",
+      effortModelIds: {
+        low: "gemini-4-hydrogen-low",
+        medium: "gemini-4-hydrogen-medium",
+        high: "gemini-4-hydrogen-high",
+        xhigh: "gemini-4-hydrogen-xhigh",
+      },
+    },
+    { id: "gemini-pro-orchestrator-neon", label: "Orchestrator (Neon)", efforts: [] },
+    { id: "gemini-pro-orchestrator", label: "Orchestrator (Carbon)", efforts: [] },
+    { id: "gemini-pro-orchestrator-argon", label: "Orchestrator (Argon)", efforts: [] },
+    {
+      id: "claude-opus-5-5",
+      label: "Claude Opus 5.5",
+      efforts: ["low", "medium", "high"],
+      defaultEffort: "high",
+      effortModelIds: {
+        low: "claude-opus-5-5-low",
+        medium: "claude-opus-5-5-medium",
+        high: "claude-opus-5-5-high",
+      },
+    },
+    {
+      id: "claude-sonnet-5-5",
+      label: "Claude Sonnet 5.5",
+      efforts: ["low", "medium", "high"],
+      defaultEffort: "high",
+      effortModelIds: {
+        low: "claude-sonnet-5-5-low",
+        medium: "claude-sonnet-5-5-medium",
+        high: "claude-sonnet-5-5-high",
+      },
+    },
+  ],
+  gemini: [],
+};
+
+let cachedOrcaBin: string | null = null;
+let cachedAgyCatalog: { at: number; families: ModelFamilyOption[] } | null = null;
+
+async function resolveOrcaBin(): Promise<string> {
+  if (cachedOrcaBin) return cachedOrcaBin;
+  const candidates = [
+    process.env.ORCA_CLI_PATH?.trim(),
+    path.join(os.homedir(), ".config", "orca", "linux-orca-cli-shim", "orca"),
+    "/usr/local/bin/orca",
+    "/usr/bin/orca",
+  ].filter((v): v is string => Boolean(v));
+
+  for (const candidate of candidates) {
+    try {
+      await fs.access(candidate);
+      cachedOrcaBin = candidate;
+      return candidate;
+    } catch {
+      // Try next.
+    }
+  }
+  return "orca";
+}
+
+async function resolveAgyBin(): Promise<string> {
+  const candidates = [
+    path.join(os.homedir(), ".local", "bin", "agy"),
+    "/usr/local/bin/agy",
+    "/usr/bin/agy",
+  ];
+  for (const candidate of candidates) {
+    try {
+      await fs.access(candidate);
+      return candidate;
+    } catch {
+      // Try next.
+    }
+  }
+  return "agy";
+}
+
+function parseJsonSafe(raw: string): Record<string, unknown> | null {
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  try {
+    return JSON.parse(trimmed) as Record<string, unknown>;
+  } catch {
+    const start = trimmed.indexOf("{");
+    const end = trimmed.lastIndexOf("}");
+    if (start >= 0 && end > start) {
+      try {
+        return JSON.parse(trimmed.slice(start, end + 1)) as Record<string, unknown>;
+      } catch {
+        return null;
+      }
+    }
+    return null;
+  }
+}
+
+async function runOrcaJson(
+  args: string[],
+  timeoutMs = 20_000,
+): Promise<Record<string, unknown>> {
+  const bin = await resolveOrcaBin();
+  let stdout = "";
+  let stderr = "";
+  try {
+    const out = await execFileAsync(bin, [...args, "--json"], {
+      timeout: timeoutMs,
+      maxBuffer: 8 * 1024 * 1024,
+      env: process.env,
+    });
+    stdout = out.stdout;
+    stderr = out.stderr;
+  } catch (err) {
+    const e = err as { stdout?: string; stderr?: string; message?: string };
+    const parsedErr =
+      parseJsonSafe(e.stdout ?? "") ?? parseJsonSafe(e.stderr ?? "");
+    const apiErr = parsedErr?.error as
+      | { message?: string; code?: string; data?: { nextSteps?: string[] } }
+      | undefined;
+    if (apiErr?.message) {
+      const detail =
+        apiErr.message === apiErr.code && apiErr.data?.nextSteps?.[0]
+          ? `${apiErr.message}: ${apiErr.data.nextSteps[0]}`
+          : apiErr.message;
+      throw new Error(detail);
+    }
+    throw new Error(e.stderr?.trim() || e.message || "调用 Orca CLI 失败");
+  }
+
+  const parsed = parseJsonSafe(stdout);
+  if (!parsed) throw new Error(stderr.trim() || "Orca CLI 未返回合法 JSON");
+  if (parsed.ok === false) {
+    const apiErr = parsed.error as { message?: string; code?: string } | undefined;
+    throw new Error(apiErr?.message || apiErr?.code || "Orca CLI 执行失败");
+  }
+  return parsed;
+}
+
+function isInternalOrcaPath(absPath: string): boolean {
+  const normalized = absPath.replace(/\\/g, "/");
+  return (
+    normalized.includes("/.orca/bots/") || normalized.endsWith("/.orca/bots")
+  );
+}
+
+export function parseAgyModelsOutput(stdout: string): ModelFamilyOption[] {
+  const familyOrder: string[] = [];
+  const byFamily = new Map<string, ModelFamilyOption>();
+
+  // Strip carriage-return spinner fragments before splitting lines.
+  const lines = stdout
+    .split(/\r?\n/)
+    .map((line) => {
+      const lastCr = line.lastIndexOf("\r");
+      return (lastCr >= 0 ? line.slice(lastCr + 1) : line).trim();
+    })
+    .filter((line) => line && !line.includes("Fetching available models"));
+
+  for (const line of lines) {
+    const match = /^([a-z0-9._-]+)\s+(.+)$/i.exec(line);
+    if (!match) continue;
+    const rawId = match[1].trim();
+    const rawLabel = match[2].trim();
+
+    const suffixMatch = /-(low|medium|high|xhigh)$/i.exec(rawId);
+    const labelEffortMatch = /\s*\((Low|Medium|High|XHigh)\)$/i.exec(rawLabel);
+
+    if (suffixMatch && labelEffortMatch) {
+      const effort = suffixMatch[1].toLowerCase() as EffortLevel;
+      const familyId = rawId.slice(0, -suffixMatch[0].length);
+      const familyLabel = rawLabel.slice(0, -labelEffortMatch[0].length).trim();
+
+      let entry = byFamily.get(familyId);
+      if (!entry) {
+        entry = {
+          id: familyId,
+          label: familyLabel,
+          efforts: [],
+          effortModelIds: {},
+        };
+        byFamily.set(familyId, entry);
+        familyOrder.push(familyId);
+      }
+      if (!entry.efforts.includes(effort)) {
+        entry.efforts.push(effort);
+      }
+      entry.effortModelIds = { ...(entry.effortModelIds ?? {}), [effort]: rawId };
+    } else {
+      if (!byFamily.has(rawId)) {
+        byFamily.set(rawId, { id: rawId, label: rawLabel, efforts: [] });
+        familyOrder.push(rawId);
+      }
+    }
+  }
+
+  return familyOrder.map((id) => {
+    const item = byFamily.get(id)!;
+    if (item.efforts.length > 0) {
+      item.efforts.sort(
+        (a, b) => EFFORT_SORT_ORDER.indexOf(a) - EFFORT_SORT_ORDER.indexOf(b),
+      );
+      item.defaultEffort = item.efforts.includes("high")
+        ? "high"
+        : item.efforts[item.efforts.length - 1];
+    }
+    return item;
+  });
+}
+
+export async function listModelCatalog(): Promise<Record<string, ModelFamilyOption[]>> {
+  const catalog: Record<string, ModelFamilyOption[]> = { ...DEFAULT_MODEL_CATALOG };
+  const now = Date.now();
+  if (cachedAgyCatalog && now - cachedAgyCatalog.at < 5 * 60_000) {
+    if (cachedAgyCatalog.families.length > 0) {
+      catalog.antigravity = cachedAgyCatalog.families;
+    }
+    return catalog;
+  }
+
+  try {
+    const bin = await resolveAgyBin();
+    const out = await execFileAsync(bin, ["models"], {
+      timeout: 8_000,
+      maxBuffer: 2 * 1024 * 1024,
+      env: process.env,
+    });
+    const parsed = parseAgyModelsOutput(out.stdout);
+    if (parsed.length > 0) {
+      cachedAgyCatalog = { at: now, families: parsed };
+      catalog.antigravity = parsed;
+    }
+  } catch {
+    // Fallback to DEFAULT_MODEL_CATALOG.antigravity.
+  }
+  return catalog;
+}
+
+export async function listGitBranches(
+  dirPath: string,
+): Promise<{ isGit: boolean; currentBranch: string | null; branches: string[] }> {
+  const absPath = path.resolve(expandHome(dirPath));
+  try {
+    const st = await fs.stat(absPath);
+    if (!st.isDirectory()) return { isGit: false, currentBranch: null, branches: [] };
+  } catch {
+    return { isGit: false, currentBranch: null, branches: [] };
+  }
+
+  try {
+    const { stdout } = await execFileAsync(
+      "git",
+      ["-C", absPath, "branch", "--format=%(HEAD)\t%(refname:short)"],
+      { timeout: 3_000, maxBuffer: 1024 * 1024 },
+    );
+    let currentBranch: string | null = null;
+    const branches: string[] = [];
+    for (const line of stdout.split(/\r?\n/)) {
+      if (!line.trim()) continue;
+      const [headMark, rawName] = line.split("\t");
+      const name = (rawName ?? "").trim();
+      if (!name || name.startsWith("(HEAD")) continue;
+      branches.push(name);
+      if (headMark?.trim() === "*") currentBranch = name;
+    }
+    return { isGit: true, currentBranch, branches };
+  } catch {
+    return { isGit: false, currentBranch: null, branches: [] };
+  }
+}
+
+interface RawRepo {
+  id: string;
+  path: string;
+  displayName: string;
+  kind: "git" | "folder";
+}
+
+interface RawWorktree {
+  worktreeId: string;
+  repoId: string;
+  path: string;
+  displayName: string;
+  branch: string | null;
+  isMainWorktree: boolean;
+  isActive: boolean;
+}
+
+async function fetchRawReposAndWorktrees(): Promise<{
+  repos: RawRepo[];
+  worktrees: RawWorktree[];
+}> {
+  const [repoRes, wtRes] = await Promise.all([
+    runOrcaJson(["repo", "list"], 8_000).catch(() => null),
+    runOrcaJson(["worktree", "ps"], 8_000).catch(() => null),
+  ]);
+
+  const repos: RawRepo[] = [];
+  const rawRepos = (
+    repoRes?.result as
+      | {
+          repos?: Array<{
+            id?: string;
+            path?: string;
+            displayName?: string;
+            kind?: string;
+          }>;
+        }
+      | undefined
+  )?.repos;
+  for (const r of rawRepos ?? []) {
+    if (typeof r.id !== "string" || typeof r.path !== "string") continue;
+    const absPath = path.resolve(expandHome(r.path));
+    if (isInternalOrcaPath(absPath)) continue;
+    repos.push({
+      id: r.id,
+      path: absPath,
+      displayName: r.displayName?.trim() || path.basename(absPath) || absPath,
+      kind: r.kind === "git" ? "git" : "folder",
+    });
+  }
+
+  const worktrees: RawWorktree[] = [];
+  const rawWts = (
+    wtRes?.result as
+      | {
+          worktrees?: Array<{
+            worktreeId?: string;
+            repoId?: string;
+            path?: string;
+            displayName?: string;
+            branch?: string | null;
+            isMainWorktree?: boolean;
+            isActive?: boolean;
+            isArchived?: boolean;
+          }>;
+        }
+      | undefined
+  )?.worktrees;
+  for (const w of rawWts ?? []) {
+    if (w.isArchived) continue;
+    if (typeof w.worktreeId !== "string" || typeof w.path !== "string") continue;
+    const absPath = path.resolve(expandHome(w.path));
+    if (isInternalOrcaPath(absPath)) continue;
+    const rawBranch = typeof w.branch === "string" ? w.branch : null;
+    const cleanBranch = rawBranch
+      ? rawBranch.replace(/^refs\/heads\//, "") || null
+      : null;
+    worktrees.push({
+      worktreeId: w.worktreeId,
+      repoId: typeof w.repoId === "string" ? w.repoId : "",
+      path: absPath,
+      displayName: w.displayName?.trim() || path.basename(absPath) || absPath,
+      branch: cleanBranch,
+      isMainWorktree: w.isMainWorktree === true,
+      isActive: w.isActive === true,
+    });
+  }
+
+  return { repos, worktrees };
+}
+
+export async function listOrcaProjects(): Promise<ProjectOption[]> {
+  const { repos, worktrees } = await fetchRawReposAndWorktrees();
+  const homeDir = path.resolve(os.homedir());
+
+  const projects = await Promise.all(
+    repos.map(async (repo): Promise<ProjectOption> => {
+      const ownWts = worktrees.filter(
+        (w) =>
+          !w.worktreeId.includes("::workspace:") &&
+          (w.repoId === repo.id || w.path === repo.path),
+      );
+      const anyActive = worktrees.some(
+        (w) => (w.repoId === repo.id || w.path === repo.path) && w.isActive,
+      );
+
+      const gitInfo =
+        repo.path === homeDir
+          ? { isGit: false, currentBranch: null, branches: [] }
+          : await listGitBranches(repo.path);
+
+      const branchMap = new Map<string, BranchOption>();
+      for (const wt of ownWts) {
+        if (!wt.branch) continue;
+        const existing = branchMap.get(wt.branch);
+        if (!existing || wt.isActive) {
+          branchMap.set(wt.branch, {
+            branch: wt.branch,
+            worktreeId: wt.worktreeId,
+            worktreeName: wt.displayName,
+            worktreePath: wt.path,
+            isCurrentHead: gitInfo.currentBranch === wt.branch,
+            isActive: wt.isActive,
+            hasWorktree: true,
+          });
+        }
+      }
+
+      for (const b of gitInfo.branches) {
+        if (branchMap.has(b)) continue;
+        const isCurrent = gitInfo.currentBranch === b;
+        const rootWt = ownWts.find((w) => w.path === repo.path);
+        branchMap.set(b, {
+          branch: b,
+          ...(isCurrent && rootWt
+            ? {
+                worktreeId: rootWt.worktreeId,
+                worktreeName: rootWt.displayName,
+                worktreePath: rootWt.path,
+              }
+            : {}),
+          isCurrentHead: isCurrent,
+          isActive: false,
+          hasWorktree: isCurrent && Boolean(rootWt),
+        });
+      }
+
+      const branches = [...branchMap.values()].sort((a, b) => {
+        if (Boolean(a.isActive) !== Boolean(b.isActive)) return a.isActive ? -1 : 1;
+        if (a.hasWorktree !== b.hasWorktree) return a.hasWorktree ? -1 : 1;
+        if (Boolean(a.isCurrentHead) !== Boolean(b.isCurrentHead)) {
+          return a.isCurrentHead ? -1 : 1;
+        }
+        return a.branch.localeCompare(b.branch, "zh-CN");
+      });
+
+      const rootWorktree =
+        ownWts.find((w) => w.path === repo.path && w.isMainWorktree) ??
+        ownWts.find((w) => w.path === repo.path) ??
+        ownWts[0];
+
+      return {
+        id: repo.id,
+        name: repo.path === homeDir ? "主目录 (~)" : repo.displayName,
+        path: repo.path,
+        kind: repo.kind,
+        isGit: repo.kind === "git" || gitInfo.isGit,
+        isActive: anyActive,
+        ...(rootWorktree ? { rootWorktreeId: rootWorktree.worktreeId } : {}),
+        branches,
+      };
+    }),
+  );
+
+  return projects.sort((a, b) => {
+    const aHome = a.path === homeDir ? 1 : 0;
+    const bHome = b.path === homeDir ? 1 : 0;
+    if (aHome !== bHome) return aHome - bHome;
+    if (a.isActive !== b.isActive) return a.isActive ? -1 : 1;
+    return a.name.localeCompare(b.name, "zh-CN");
+  });
+}
+
+export async function listBranchesForPath(
+  rawPath: string,
+): Promise<{ isGit: boolean; branches: BranchOption[] }> {
+  const absPath = path.resolve(expandHome(rawPath));
+  const projects = await listOrcaProjects();
+  const matched =
+    projects.find((p) => p.path === absPath) ??
+    projects.find((p) => p.branches.some((b) => b.worktreePath === absPath));
+  if (matched) return { isGit: matched.isGit, branches: matched.branches };
+
+  const gitInfo = await listGitBranches(absPath);
+  if (!gitInfo.isGit) return { isGit: false, branches: [] };
+  const branches: BranchOption[] = gitInfo.branches
+    .map((b) => ({
+      branch: b,
+      isCurrentHead: gitInfo.currentBranch === b,
+      hasWorktree: false,
+    }))
+    .sort((a, b) => {
+      if (Boolean(a.isCurrentHead) !== Boolean(b.isCurrentHead)) {
+        return a.isCurrentHead ? -1 : 1;
+      }
+      return a.branch.localeCompare(b.branch, "zh-CN");
+    });
+  return { isGit: true, branches };
+}
+
+export async function listInstalledAgents(): Promise<OrcaAgentOption[]> {
+  try {
+    const parsed = await runOrcaJson(["agent", "installed"], 8_000);
+    const result = parsed.result as
+      | { agents?: Array<{ id?: string; name?: string; default?: boolean }> }
+      | undefined;
+    const installed: OrcaAgentOption[] = [];
+    for (const item of result?.agents ?? []) {
+      if (typeof item.id === "string" && item.id.trim()) {
+        const id = item.id.trim();
+        installed.push({
+          id,
+          name: item.name?.trim() || id,
+          installed: true,
+          isDefault: item.default === true,
+          supportsModelSelection: id !== "gemini",
+        });
+      }
+    }
+    if (installed.length > 0) {
+      return installed;
+    }
+  } catch {
+    // Fallback list when CLI is unreachable.
+  }
+  return FALLBACK_AGENTS;
+}
+
+function buildAgentPrompt(
+  task: TaskModel,
+  subtask?: Subtask,
+  extraPrompt?: string,
+): string {
+  const extra = extraPrompt?.trim();
+  if (subtask) {
+    const lines: string[] = [
+      `请帮我完成以下 TodoList 子任务：`,
+      `- 当前目标子任务：${subtask.title}`,
+      `- 所属父任务：${task.title}`,
+      `- 所属工作线：${task.lineName}`,
+      `- 父任务进度：${STATUS_LABEL[task.status]}（${task.doneCount}/${task.total} 子任务，${task.pct}%）`,
+      `- 计划时间：${task.start} 至 ${task.end}`,
+    ];
+    if (task.subtasks.length > 1) {
+      lines.push(`- 完整子任务上下文：`);
+      for (const s of task.subtasks) {
+        const mark = s.id === subtask.id ? "👉 [当前目标]" : s.done ? "[x]" : "[ ]";
+        lines.push(`  - ${mark} ${s.title}`);
+      }
+    }
+    if (extra) lines.push(`- 补充要求：${extra}`);
+    lines.push(
+      ``,
+      `请聚焦完成「${subtask.title}」这一步子任务，避免超出范围改动无关项；先检查当前工作区上下文再执行，如有阻塞或关键决策需要确认，请及时停下来向我说明。`,
+    );
+    return lines.join("\n");
+  }
+
+  const lines: string[] = [
+    `请帮我推进以下 TodoList 任务：`,
+    `- 任务标题：${task.title}`,
+    `- 所属工作线：${task.lineName}`,
+    `- 当前状态：${STATUS_LABEL[task.status]}（进度 ${task.pct}%）`,
+    `- 计划时间：${task.start} 至 ${task.end}`,
+  ];
+  if (task.subtasks.length > 0) {
+    lines.push(`- 子任务清单：`);
+    for (const sub of task.subtasks) {
+      lines.push(`  - [${sub.done ? "x" : " "}] ${sub.title}`);
+    }
+  }
+  if (extra) lines.push(`- 补充要求：${extra}`);
+  lines.push(
+    ``,
+    `请先检查当前工作区上下文，制定简洁的实现/执行步骤并推进未完成项；如有阻塞或关键决策需要确认，请及时停下来向我说明。`,
+  );
+  return lines.join("\n");
+}
+
+function makeWorktreeSlug(title: string, branch: string): string {
+  const ascii = `${branch}-${title}`
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, "-")
+    .replace(/^-+|-+$/g, "")
+    .slice(0, 28);
+  const stamp = Date.now().toString(36).slice(-4);
+  return `${ascii || "task"}-${stamp}`;
+}
+
+export function validateNewBranchName(raw: string): string | null {
+  const name = raw.trim();
+  if (!name) return null;
+  if (
+    /[\s~^:?*[\]\\]/.test(name) ||
+    /[\u0000-\u001f\u007f]/.test(name) ||
+    name.includes("..") ||
+    name.includes("//") ||
+    name.includes("@{") ||
+    name.startsWith("-") ||
+    name.startsWith("/") ||
+    name.startsWith(".") ||
+    name.endsWith("/") ||
+    name.endsWith(".") ||
+    name.endsWith(".lock") ||
+    name === "@"
+  ) {
+    return "新分支名格式不合法：不能包含空格、..、// 或特殊符号（~ ^ : ? * [ \\），且不能以 - / . 开头或结尾。";
+  }
+  return null;
+}
+
+function makeWorktreeName(
+  title: string,
+  baseBranch: string,
+  customNewBranch?: string,
+): string {
+  const trimmed = customNewBranch?.trim();
+  if (trimmed) {
+    const clean = trimmed
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, "-")
+      .replace(/^-+|-+$/g, "")
+      .slice(0, 40);
+    if (clean) return clean;
+  }
+  return makeWorktreeSlug(title, baseBranch || "task");
+}
+
+function stripRefsHeads(ref: string | null | undefined): string | null {
+  if (!ref) return null;
+  const cleaned = ref.trim().replace(/^refs\/heads\//, "");
+  return cleaned || null;
+}
+
+function resolveCliModelAndEffort(
+  agent: string,
+  catalog: Record<string, ModelFamilyOption[]>,
+  rawModel?: string,
+  rawEffort?: "" | EffortLevel,
+): { cliModel?: string; cliEffort?: EffortLevel; displayModel?: string; displayEffort?: EffortLevel } {
+  if (agent === "gemini") {
+    return {};
+  }
+  const modelInput = rawModel?.trim() || "";
+  const effortInput = rawEffort?.trim() ? (rawEffort.trim() as EffortLevel) : undefined;
+  const families = catalog[agent] ?? [];
+  const matchedFamily = families.find(
+    (f) =>
+      f.id === modelInput ||
+      Object.values(f.effortModelIds ?? {}).includes(modelInput),
+  );
+
+  // Antigravity encodes effort inside the variant model id (e.g. gemini-4-neon-xhigh) and refuses --effort xhigh.
+  if (matchedFamily?.effortModelIds) {
+    const validEffort =
+      effortInput && matchedFamily.efforts.includes(effortInput)
+        ? effortInput
+        : matchedFamily.defaultEffort;
+    const variantId =
+      (validEffort && matchedFamily.effortModelIds[validEffort]) ||
+      (Object.values(matchedFamily.effortModelIds).includes(modelInput)
+        ? modelInput
+        : Object.values(matchedFamily.effortModelIds)[0]);
+    return {
+      cliModel: variantId,
+      cliEffort: undefined,
+      displayModel: matchedFamily.label,
+      displayEffort: validEffort,
+    };
+  }
+
+  if (matchedFamily && matchedFamily.efforts.length === 0) {
+    return {
+      cliModel: matchedFamily.id,
+      cliEffort: undefined,
+      displayModel: matchedFamily.label,
+      displayEffort: undefined,
+    };
+  }
+
+  if (effortInput && !modelInput) {
+    throw new Error("Orca 指定思考强度（Effort）时需要同时选择模型。");
+  }
+
+  const clampedEffort =
+    effortInput && matchedFamily && matchedFamily.efforts.length > 0
+      ? matchedFamily.efforts.includes(effortInput)
+        ? effortInput
+        : matchedFamily.efforts[matchedFamily.efforts.length - 1]
+      : effortInput;
+
+  return {
+    cliModel: modelInput || undefined,
+    cliEffort: clampedEffort,
+    displayModel: matchedFamily?.label || modelInput || undefined,
+    displayEffort: clampedEffort,
+  };
+}
+
+export interface WebDispatchRequest {
+  taskId: string;
+  subId?: string;
+  projectPath: string;
+  branch?: string;
+  branchMode?: BranchMode;
+  newBranch?: string;
+  agent: string;
+  effort?: "" | EffortLevel;
+  model?: string;
+  surface?: LaunchSurface;
+  extraPrompt?: string;
+  focus?: boolean;
+}
+
+export async function dispatchTaskToOrca(input: WebDispatchRequest) {
+  const store = await readPlannerStore();
+  const { tasks } = buildModel(store.envelope.data);
+  const task = tasks.find((t) => t.id === input.taskId);
+  if (!task) throw new Error(`未找到任务 ${input.taskId}`);
+
+  let subtask: Subtask | undefined;
+  if (input.subId) {
+    subtask = task.subtasks.find((s) => s.id === input.subId);
+    if (!subtask) throw new Error(`未找到子任务 ${input.subId}`);
+  }
+
+  const agent = input.agent.trim();
+  if (!agent) throw new Error("请选择要派发的 Agent");
+
+  const catalog = await listModelCatalog();
+  const resolved = resolveCliModelAndEffort(agent, catalog, input.model, input.effort);
+
+  const rawPath = input.projectPath.trim();
+  if (!rawPath) throw new Error("请填写项目地址");
+  const absPath = path.resolve(expandHome(rawPath));
+
+  let stat;
+  try {
+    stat = await fs.stat(absPath);
+  } catch {
+    throw new Error(`项目地址不存在：${absPath}`);
+  }
+  if (!stat.isDirectory()) {
+    throw new Error(`项目地址必须是文件夹：${absPath}`);
+  }
+
+  const cleanedNewBranch = input.newBranch?.trim() || "";
+  const branchValidationError = validateNewBranchName(cleanedNewBranch);
+  if (branchValidationError) {
+    throw new Error(branchValidationError);
+  }
+
+  const projects = await listOrcaProjects();
+  let matchedProject =
+    projects.find((p) => p.path === absPath) ??
+    projects.find((p) => p.branches.some((b) => b.worktreePath === absPath));
+  const matchedWorktreeBranch =
+    matchedProject && matchedProject.path !== absPath
+      ? matchedProject.branches.find((b) => b.worktreePath === absPath)
+      : undefined;
+
+  const repoPath = matchedProject?.path ?? absPath;
+  const chosenBranch =
+    input.branch?.trim() || matchedWorktreeBranch?.branch || "";
+  const gitInfo = await listGitBranches(repoPath);
+
+  if (!matchedProject) {
+    const kind: "git" | "folder" = gitInfo.isGit ? "git" : "folder";
+    await runOrcaJson(["repo", "add", "--path", absPath, "--kind", kind], 15_000);
+    const refreshed = await listOrcaProjects();
+    matchedProject = refreshed.find((p) => p.path === absPath);
+  }
+
+  const projectKind: "git" | "folder" =
+    matchedProject?.kind ?? (gitInfo.isGit ? "git" : "folder");
+  const supportsGitWorktree = projectKind === "git";
+  const effectiveBranchMode: BranchMode =
+    input.branchMode ?? (cleanedNewBranch ? "new" : "existing");
+
+  if (effectiveBranchMode === "new") {
+    if (!gitInfo.isGit && projectKind !== "git") {
+      throw new Error("当前项目不是 Git 仓库，无法创建新分支。");
+    }
+    if (!supportsGitWorktree) {
+      throw new Error(
+        "该项目在 Orca 中是以普通文件夹（folder）方式导入的，暂不支持创建 Git 新分支 worktree；请在 Orca 中以 Git 仓库重新导入，或切换为「已有工作区」模式。",
+      );
+    }
+  }
+
+  const prompt = buildAgentPrompt(task, subtask, input.extraPrompt);
+  const branchMatch = chosenBranch
+    ? matchedProject?.branches.find((b) => b.branch === chosenBranch)
+    : undefined;
+
+  let parsed: Record<string, unknown>;
+  let launchedPath = absPath;
+  let launchedBranch: string | null = chosenBranch || gitInfo.currentBranch || null;
+  let createdNewWorktree = false;
+  let surfaceFallbackNote = "";
+
+  const runWithSurfaceFallback = async (
+    buildArgs: (surface?: LaunchSurface) => string[],
+    timeoutMs: number,
+  ) => {
+    try {
+      return await runOrcaJson(buildArgs(input.surface), timeoutMs);
+    } catch (err) {
+      if (
+        input.surface === "chat" &&
+        err instanceof Error &&
+        /chat|surface|unsupported/i.test(err.message)
+      ) {
+        surfaceFallbackNote = "（该 Agent 暂不支持对话模式，已自动以终端启动）";
+        return await runOrcaJson(buildArgs("terminal"), timeoutMs);
+      }
+      throw err;
+    }
+  };
+
+  const formatWorktreeSelector = (wtId: string): string => {
+    if (wtId.startsWith("identity:") || wtId.startsWith("folder:") || wtId.startsWith("id:")) {
+      return wtId;
+    }
+    if (wtId.includes("::")) return `id:${wtId}`;
+    return wtId;
+  };
+
+  const shouldCreateWorktree =
+    supportsGitWorktree &&
+    (effectiveBranchMode === "new" ||
+      (Boolean(chosenBranch) &&
+        !branchMatch?.hasWorktree &&
+        gitInfo.currentBranch !== chosenBranch));
+
+  if (shouldCreateWorktree) {
+    createdNewWorktree = true;
+    const baseBranch = chosenBranch || gitInfo.currentBranch || "";
+    const wtName = makeWorktreeName(
+      subtask?.title ?? task.title,
+      baseBranch,
+      cleanedNewBranch || undefined,
+    );
+    const repoSelector = `path:${matchedProject?.path ?? absPath}`;
+    parsed = await runWithSurfaceFallback((surface) => {
+      const wtArgs = [
+        "worktree",
+        "create",
+        "--repo",
+        repoSelector,
+        "--name",
+        wtName,
+      ];
+      if (baseBranch) wtArgs.push("--base-branch", baseBranch);
+      if (cleanedNewBranch) wtArgs.push("--branch", cleanedNewBranch);
+      wtArgs.push(
+        "--no-parent",
+        "--agent",
+        agent,
+        "--prompt",
+        prompt,
+      );
+      if (resolved.cliModel) wtArgs.push("--model", resolved.cliModel);
+      if (resolved.cliEffort) wtArgs.push("--effort", resolved.cliEffort);
+      if (surface) wtArgs.push("--surface", surface);
+      if (input.focus !== false) wtArgs.push("--activate");
+      return wtArgs;
+    }, 60_000);
+  } else {
+    let selector = `path:${absPath}`;
+    let fallbackPathSelector: string | null = null;
+    if (branchMatch?.worktreeId) {
+      launchedPath = branchMatch.worktreePath || absPath;
+      selector = formatWorktreeSelector(branchMatch.worktreeId);
+      fallbackPathSelector = `path:${launchedPath}`;
+    } else if (matchedWorktreeBranch?.worktreeId) {
+      launchedPath = matchedWorktreeBranch.worktreePath || absPath;
+      selector = formatWorktreeSelector(matchedWorktreeBranch.worktreeId);
+      fallbackPathSelector = `path:${launchedPath}`;
+    } else if (matchedProject?.rootWorktreeId) {
+      selector = formatWorktreeSelector(matchedProject.rootWorktreeId);
+      fallbackPathSelector = `path:${repoPath}`;
+    } else if (matchedProject) {
+      const rootWt = matchedProject.branches.find(
+        (b) => b.hasWorktree && b.worktreePath === repoPath,
+      );
+      if (rootWt?.worktreeId) {
+        selector = formatWorktreeSelector(rootWt.worktreeId);
+        fallbackPathSelector = `path:${repoPath}`;
+      }
+    }
+
+    const buildLaunchArgs = (wtSelector: string) => (surface?: LaunchSurface) => {
+      const args = [
+        "agent",
+        "launch",
+        "--agent",
+        agent,
+        "--worktree",
+        wtSelector,
+        "--prompt",
+        prompt,
+      ];
+      if (resolved.cliModel) args.push("--model", resolved.cliModel);
+      if (resolved.cliEffort) args.push("--effort", resolved.cliEffort);
+      if (surface) args.push("--surface", surface);
+      if (input.focus !== false) args.push("--focus");
+      return args;
+    };
+
+    try {
+      parsed = await runWithSurfaceFallback(buildLaunchArgs(selector), 25_000);
+    } catch (err) {
+      if (
+        fallbackPathSelector &&
+        err instanceof Error &&
+        err.message.includes("selector_not_found")
+      ) {
+        parsed = await runWithSurfaceFallback(
+          buildLaunchArgs(fallbackPathSelector),
+          25_000,
+        );
+      } else {
+        throw err;
+      }
+    }
+  }
+
+  let updatedStore = store;
+  if (task.status === "todo") {
+    updatedStore = await mutatePlannerStore({
+      op: "moveTask",
+      taskId: task.id,
+      lineId: task.lineId,
+      status: "doing",
+    });
+  }
+
+  const result = (parsed.result ?? {}) as Record<string, unknown>;
+  const createdWorktree = result.worktree as
+    | {
+        id?: string;
+        path?: string;
+        branch?: string | null;
+        displayName?: string;
+      }
+    | undefined;
+  if (typeof createdWorktree?.path === "string" && createdWorktree.path.trim()) {
+    launchedPath = createdWorktree.path.trim();
+  }
+  const actualCreatedBranch = stripRefsHeads(createdWorktree?.branch);
+  if (actualCreatedBranch) {
+    launchedBranch = actualCreatedBranch;
+  } else if (createdNewWorktree && cleanedNewBranch) {
+    launchedBranch = cleanedNewBranch;
+  }
+
+  const launch = (result.launch ?? result) as Record<string, unknown>;
+  const outcome = (launch.outcome ?? result.outcome) as
+    | { kind?: string; handle?: string }
+    | undefined;
+
+  return {
+    handle:
+      (typeof outcome?.handle === "string" && outcome.handle) ||
+      (typeof result.terminalId === "string" && result.terminalId) ||
+      (typeof result.agentTerminalHandle === "string" && result.agentTerminalHandle) ||
+      (typeof result.orcaSessionId === "string" && result.orcaSessionId) ||
+      "",
+    projectPath: launchedPath,
+    branch: launchedBranch,
+    createdBranch: createdNewWorktree,
+    agent,
+    effort: resolved.displayEffort || null,
+    model: resolved.displayModel || null,
+    note: surfaceFallbackNote || null,
+    store: updatedStore,
+  };
+}

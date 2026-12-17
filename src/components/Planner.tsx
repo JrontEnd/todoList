@@ -1,10 +1,9 @@
 "use client";
 
-import { useState } from "react";
+import { useRef, useState } from "react";
 import { buildModel } from "@/lib/derive";
 import { addDays, formatMD, startOfWeek } from "@/lib/dates";
-import { DEFAULT_SELECTED_ID } from "@/lib/seed";
-import { plannerActions, usePlanner } from "@/lib/store";
+import { plannerActions, usePlanner, usePlannerSync } from "@/lib/store";
 import { useToday } from "@/lib/useToday";
 import { BoardView } from "./BoardView";
 import { ListView } from "./ListView";
@@ -23,10 +22,13 @@ const VIEWS: { key: ViewKey; label: string }[] = [
 
 export default function Planner() {
   const data = usePlanner();
+  const sync = usePlannerSync();
   const today = useToday();
   const [view, setView] = useState<ViewKey>("board");
-  const [selectedId, setSelectedId] = useState<string | null>(DEFAULT_SELECTED_ID);
+  const [selectedId, setSelectedId] = useState<string | null>(null);
   const [creating, setCreating] = useState(false);
+  const [notice, setNotice] = useState<string | null>(null);
+  const importInputRef = useRef<HTMLInputElement>(null);
 
   // 服务端渲染和首次水合时还没有「今天」和本地存储里的数据，先显示骨架
   if (!today) {
@@ -40,6 +42,21 @@ export default function Planner() {
   const { lines, tasks } = buildModel(data);
   const selected = tasks.find((t) => t.id === selectedId) ?? tasks[0] ?? null;
   const weekStart = startOfWeek(today);
+
+  const handleImportFile = async (file: File) => {
+    try {
+      const text = await file.text();
+      const parsed: unknown = JSON.parse(text);
+      const res = await plannerActions.importBackupData(parsed);
+      if (res.ok) {
+        setNotice("已按 ID 合并导入备份（保留已有任务，不覆盖）");
+      } else {
+        setNotice(`导入失败：${res.error ?? "文件格式无效"}`);
+      }
+    } catch {
+      setNotice("导入失败：无法解析所选 JSON 文件");
+    }
+  };
 
   return (
     <div className="flex min-h-screen flex-col">
@@ -84,29 +101,126 @@ export default function Planner() {
 
       <div className="flex flex-wrap items-center gap-2 border-b border-edge bg-white px-7 py-3 text-[13px]">
         <span className="mr-1 text-muted">工作线</span>
-        {lines.map((l) => (
+        {lines.length === 0 ? (
+          <span className="text-faint">暂无工作线</span>
+        ) : (
+          lines.map((l) => (
+            <span
+              key={l.id}
+              className="inline-flex items-center gap-1.5 rounded-full border border-edge bg-white px-2.5 py-1.5"
+            >
+              <ColorDot color={l.color} />
+              {l.name}
+              <span className="text-muted">{l.openCount} 项未完</span>
+            </span>
+          ))
+        )}
+
+        <div className="ml-auto flex flex-wrap items-center gap-2 text-xs">
           <span
-            key={l.id}
-            className="inline-flex items-center gap-1.5 rounded-full border border-edge bg-white px-2.5 py-1.5"
+            title={sync.filePath || "本地共享数据文件"}
+            className={`inline-flex items-center gap-1.5 rounded-full px-2.5 py-1 ${
+              sync.status === "error" || sync.status === "offline"
+                ? "bg-[#FDECEC] text-[#B42318]"
+                : "bg-panel text-muted"
+            }`}
           >
-            <ColorDot color={l.color} />
-            {l.name}
-            <span className="text-muted">{l.openCount} 项未完</span>
+            <span
+              className={`size-1.5 rounded-full ${
+                sync.status === "synced"
+                  ? "bg-[#15803D]"
+                  : sync.status === "saving" || sync.status === "loading"
+                    ? "bg-accent"
+                    : "bg-[#B42318]"
+              }`}
+            />
+            {sync.status === "synced" &&
+              `已与 Orca 共享存储 · rev ${sync.revision} · 备份 ${sync.backupCount + sync.snapshotCount}`}
+            {sync.status === "saving" && "正在原子写入并备份…"}
+            {sync.status === "loading" && "正在连接共享数据…"}
+            {sync.status === "offline" && "离线缓存模式"}
+            {sync.status === "error" && "同步异常"}
           </span>
-        ))}
-        <button
-          type="button"
-          onClick={() => {
-            if (window.confirm("用示例数据覆盖当前所有工作线和任务？")) {
-              plannerActions.resetToSample();
-              setSelectedId(DEFAULT_SELECTED_ID);
-            }
-          }}
-          className="ml-auto rounded-md px-2 py-1 text-xs text-muted hover:bg-panel hover:text-ink"
-        >
-          恢复示例数据
-        </button>
+
+          {(sync.status === "error" || sync.status === "offline") && (
+            <button
+              type="button"
+              onClick={() => void plannerActions.retrySync()}
+              className="rounded-md border border-edge bg-white px-2 py-1 text-ink-2 hover:bg-panel"
+            >
+              重试同步
+            </button>
+          )}
+
+          <a
+            href="/api/planner/backup"
+            download
+            className="rounded-md px-2 py-1 text-muted hover:bg-panel hover:text-ink"
+          >
+            导出备份
+          </a>
+
+          <button
+            type="button"
+            onClick={() => importInputRef.current?.click()}
+            className="rounded-md px-2 py-1 text-muted hover:bg-panel hover:text-ink"
+          >
+            合并导入
+          </button>
+          <input
+            ref={importInputRef}
+            type="file"
+            accept="application/json,.json"
+            className="hidden"
+            onChange={(e) => {
+              const file = e.target.files?.[0];
+              if (file) void handleImportFile(file);
+              e.target.value = "";
+            }}
+          />
+
+          {(lines.length > 0 || tasks.length > 0) && (
+            <button
+              type="button"
+              onClick={() => {
+                if (
+                  window.confirm(
+                    "清空当前所有工作线和任务？清空前会自动在本地 backups/snapshots/ 保存一份永久快照。",
+                  )
+                ) {
+                  plannerActions.clearAll();
+                  setSelectedId(null);
+                  setNotice("已清空，清空前的快照已自动归档至本地 backups/snapshots/");
+                }
+              }}
+              className="rounded-md px-2 py-1 text-muted hover:bg-[#FDECEC] hover:text-[#B42318]"
+            >
+              清空数据
+            </button>
+          )}
+        </div>
       </div>
+
+      {(sync.error || sync.recoveredFromBackup || notice) && (
+        <div className="flex flex-wrap items-center gap-3 border-b border-edge bg-[#FFFBEB] px-7 py-2 text-xs text-[#92400E]">
+          {sync.error && <span>{sync.error}</span>}
+          {sync.recoveredFromBackup && (
+            <span>
+              检测到主文件异常，已自动从备份 {sync.recoveredFromBackup} 恢复数据（原文件已隔离在 corrupted/ 目录）。
+            </span>
+          )}
+          {notice && <span>{notice}</span>}
+          {notice && (
+            <button
+              type="button"
+              onClick={() => setNotice(null)}
+              className="ml-auto rounded px-1.5 py-0.5 text-[#92400E] hover:bg-[#FEF3C7]"
+            >
+              知道了
+            </button>
+          )}
+        </div>
+      )}
 
       <div className="flex flex-1 flex-wrap items-start gap-5 px-7 py-5">
         <main className="min-w-0 flex-[999_1_560px]">
@@ -131,7 +245,7 @@ export default function Planner() {
             />
           )}
         </main>
-        <TaskDetail key={selected?.id ?? "none"} task={selected} />
+        <TaskDetail key={selected?.id ?? "none"} task={selected} onNotice={setNotice} />
       </div>
 
       {creating && (

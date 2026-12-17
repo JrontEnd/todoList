@@ -1,0 +1,582 @@
+import crypto from "node:crypto";
+import fs from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import {
+  applyPlannerOperation,
+  createEmptyPlannerData,
+  validatePlannerData,
+  type PlannerOperation,
+} from "./plannerOps";
+import type { PlannerData } from "./types";
+
+export interface PlannerEnvelope {
+  schemaVersion: 1;
+  revision: number;
+  updatedAt: string;
+  checksum: string;
+  data: PlannerData;
+}
+
+export interface ReadStoreResult {
+  envelope: PlannerEnvelope;
+  filePath: string;
+  backupCount: number;
+  snapshotCount: number;
+  recoveredFromBackup?: string;
+}
+
+export interface BackupEntry {
+  name: string;
+  kind: "rolling" | "snapshot";
+  size: number;
+  mtimeMs: number;
+}
+
+export class CorruptedStoreError extends Error {
+  readonly code = "STORE_CORRUPTED";
+  readonly quarantinePath?: string;
+
+  constructor(message: string, quarantinePath?: string) {
+    super(message);
+    this.name = "CorruptedStoreError";
+    this.quarantinePath = quarantinePath;
+  }
+}
+
+const MAX_ROLLING_BACKUPS = 50;
+const LOCK_TIMEOUT_MS = 5000;
+const STALE_LOCK_DEAD_PID_MS = 15_000;
+const STALE_LOCK_FORCE_MS = 60_000;
+
+export function expandHome(filePath: string): string {
+  if (filePath === "~") return os.homedir();
+  if (filePath.startsWith("~/")) {
+    return path.join(os.homedir(), filePath.slice(2));
+  }
+  return filePath;
+}
+
+export function getDefaultDataFilePath(): string {
+  const fromEnv = process.env.TODOLIST_DATA_FILE?.trim();
+  if (fromEnv) return path.resolve(expandHome(fromEnv));
+  const xdg = process.env.XDG_DATA_HOME?.trim();
+  const baseDir = xdg ? expandHome(xdg) : path.join(os.homedir(), ".local", "share");
+  return path.join(baseDir, "todolist-planner", "planner.json");
+}
+
+function storePaths(filePath: string) {
+  const resolved = path.resolve(expandHome(filePath));
+  const dir = path.dirname(resolved);
+  return {
+    dir,
+    mainPath: resolved,
+    lastGoodPath: path.join(dir, "last-good.json"),
+    lockPath: path.join(dir, ".planner.lock"),
+    backupsDir: path.join(dir, "backups"),
+    snapshotsDir: path.join(dir, "backups", "snapshots"),
+    corruptedDir: path.join(dir, "corrupted"),
+  };
+}
+
+export function computeChecksum(data: PlannerData): string {
+  return crypto.createHash("sha256").update(JSON.stringify(data), "utf8").digest("hex");
+}
+
+function buildEnvelope(data: PlannerData, revision: number, updatedAt: string): PlannerEnvelope {
+  return {
+    schemaVersion: 1,
+    revision,
+    updatedAt,
+    checksum: computeChecksum(data),
+    data,
+  };
+}
+
+function timestampSlug(date = new Date()): string {
+  const pad = (n: number, len = 2) => String(n).padStart(len, "0");
+  return [
+    date.getFullYear(),
+    pad(date.getMonth() + 1),
+    pad(date.getDate()),
+    "-",
+    pad(date.getHours()),
+    pad(date.getMinutes()),
+    pad(date.getSeconds()),
+    "-",
+    pad(date.getMilliseconds(), 3),
+  ].join("");
+}
+
+function parseEnvelopeText(
+  raw: string,
+): { ok: true; envelope: PlannerEnvelope } | { ok: false; error: string } {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch (err) {
+    return {
+      ok: false,
+      error: `JSON 解析失败: ${err instanceof Error ? err.message : String(err)}`,
+    };
+  }
+
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    return { ok: false, error: "文件内容不是 JSON 对象" };
+  }
+
+  const obj = parsed as Record<string, unknown>;
+
+  // Wrapped envelope format
+  if ("schemaVersion" in obj || "data" in obj) {
+    if (obj.schemaVersion !== 1) {
+      return { ok: false, error: `不支持的存储结构版本: ${String(obj.schemaVersion)}` };
+    }
+    if (
+      typeof obj.revision !== "number" ||
+      !Number.isInteger(obj.revision) ||
+      obj.revision < 0
+    ) {
+      return { ok: false, error: "revision 字段无效" };
+    }
+    if (typeof obj.updatedAt !== "string") {
+      return { ok: false, error: "updatedAt 字段无效" };
+    }
+    const checked = validatePlannerData(obj.data);
+    if (!checked.ok) {
+      return { ok: false, error: checked.error };
+    }
+    const expectedChecksum = computeChecksum(checked.data);
+    if (typeof obj.checksum !== "string" || obj.checksum !== expectedChecksum) {
+      return { ok: false, error: "数据校验和 (SHA-256) 不匹配，疑似写入中断或损坏" };
+    }
+    return {
+      ok: true,
+      envelope: {
+        schemaVersion: 1,
+        revision: obj.revision,
+        updatedAt: obj.updatedAt,
+        checksum: expectedChecksum,
+        data: checked.data,
+      },
+    };
+  }
+
+  // Raw PlannerData fallback (e.g. manually placed export)
+  const rawChecked = validatePlannerData(obj);
+  if (!rawChecked.ok) {
+    return { ok: false, error: rawChecked.error };
+  }
+  return {
+    ok: true,
+    envelope: buildEnvelope(rawChecked.data, 1, new Date().toISOString()),
+  };
+}
+
+function isPidAlive(pid: number): boolean {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException).code;
+    return code === "EPERM";
+  }
+}
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+async function withFileLock<T>(filePath: string, fn: () => Promise<T>): Promise<T> {
+  const { dir, lockPath } = storePaths(filePath);
+  await fs.mkdir(dir, { recursive: true, mode: 0o700 });
+
+  const deadline = Date.now() + LOCK_TIMEOUT_MS;
+  while (true) {
+    try {
+      const fh = await fs.open(lockPath, "wx", 0o600);
+      try {
+        await fh.writeFile(
+          JSON.stringify({ pid: process.pid, createdAt: Date.now() }),
+          "utf8",
+        );
+      } finally {
+        await fh.close();
+      }
+      break;
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException).code;
+      if (code !== "EEXIST") throw err;
+
+      try {
+        const raw = await fs.readFile(lockPath, "utf8");
+        const info = JSON.parse(raw) as { pid?: number; createdAt?: number };
+        const age = Date.now() - (typeof info.createdAt === "number" ? info.createdAt : 0);
+        const dead = typeof info.pid === "number" ? !isPidAlive(info.pid) : true;
+        if ((dead && age > STALE_LOCK_DEAD_PID_MS) || age > STALE_LOCK_FORCE_MS) {
+          await fs.unlink(lockPath).catch(() => {});
+          continue;
+        }
+      } catch {
+        const stat = await fs.stat(lockPath).catch(() => null);
+        if (stat && Date.now() - stat.mtimeMs > STALE_LOCK_DEAD_PID_MS) {
+          await fs.unlink(lockPath).catch(() => {});
+          continue;
+        }
+      }
+
+      if (Date.now() >= deadline) {
+        const lockErr = new Error("数据文件正在被其他进程写入，获取文件锁超时，请稍后重试");
+        (lockErr as NodeJS.ErrnoException).code = "LOCK_TIMEOUT";
+        throw lockErr;
+      }
+      await sleep(25 + Math.floor(Math.random() * 45));
+    }
+  }
+
+  try {
+    return await fn();
+  } finally {
+    await fs.unlink(lockPath).catch(() => {});
+  }
+}
+
+async function atomicWriteText(targetPath: string, text: string): Promise<void> {
+  const dir = path.dirname(targetPath);
+  await fs.mkdir(dir, { recursive: true, mode: 0o700 });
+  const tmpPath = path.join(
+    dir,
+    `.${path.basename(targetPath)}.tmp.${process.pid}.${crypto.randomBytes(6).toString("hex")}`,
+  );
+  const fh = await fs.open(tmpPath, "w", 0o600);
+  try {
+    await fh.writeFile(text, "utf8");
+    await fh.sync();
+  } catch (err) {
+    await fh.close().catch(() => {});
+    await fs.unlink(tmpPath).catch(() => {});
+    throw err;
+  }
+  await fh.close();
+  try {
+    await fs.rename(tmpPath, targetPath);
+  } catch (err) {
+    await fs.unlink(tmpPath).catch(() => {});
+    throw err;
+  }
+  // Best-effort directory fsync for rename durability on POSIX filesystems.
+  try {
+    const dirFh = await fs.open(dir, "r");
+    try {
+      await dirFh.sync();
+    } finally {
+      await dirFh.close();
+    }
+  } catch {
+    // Ignore platforms/filesystems that disallow fsync on directory fds.
+  }
+}
+
+async function atomicWriteJson(targetPath: string, value: unknown): Promise<void> {
+  await atomicWriteText(targetPath, `${JSON.stringify(value, null, 2)}\n`);
+}
+
+async function readJsonFilesNewestFirst(dir: string): Promise<string[]> {
+  try {
+    const entries = await fs.readdir(dir, { withFileTypes: true });
+    const files = entries
+      .filter((e) => e.isFile() && e.name.endsWith(".json"))
+      .map((e) => e.name)
+      .sort()
+      .reverse();
+    return files;
+  } catch {
+    return [];
+  }
+}
+
+async function quarantineCorruptedFile(
+  filePath: string,
+  rawBytes: string,
+): Promise<string> {
+  const { corruptedDir } = storePaths(filePath);
+  await fs.mkdir(corruptedDir, { recursive: true, mode: 0o700 });
+  const existing = await readJsonFilesNewestFirst(corruptedDir);
+  if (existing.length > 0) {
+    const latestPath = path.join(corruptedDir, existing[0]);
+    const latestRaw = await fs.readFile(latestPath, "utf8").catch(() => null);
+    if (latestRaw === rawBytes) return latestPath;
+  }
+  const dest = path.join(corruptedDir, `planner-${timestampSlug()}.corrupted.json`);
+  await atomicWriteText(dest, rawBytes);
+  return dest;
+}
+
+async function tryRecoverFromBackups(
+  filePath: string,
+): Promise<{ envelope: PlannerEnvelope; source: string } | null> {
+  const { lastGoodPath, backupsDir, snapshotsDir } = storePaths(filePath);
+  const candidates: Array<{ fullPath: string; label: string }> = [
+    { fullPath: lastGoodPath, label: "last-good.json" },
+  ];
+
+  for (const name of await readJsonFilesNewestFirst(backupsDir)) {
+    candidates.push({ fullPath: path.join(backupsDir, name), label: `backups/${name}` });
+  }
+  for (const name of await readJsonFilesNewestFirst(snapshotsDir)) {
+    candidates.push({
+      fullPath: path.join(snapshotsDir, name),
+      label: `backups/snapshots/${name}`,
+    });
+  }
+
+  for (const c of candidates) {
+    const raw = await fs.readFile(c.fullPath, "utf8").catch(() => null);
+    if (raw === null) continue;
+    const parsed = parseEnvelopeText(raw);
+    if (parsed.ok) {
+      return { envelope: parsed.envelope, source: c.label };
+    }
+  }
+  return null;
+}
+
+async function countBackups(filePath: string): Promise<{ backupCount: number; snapshotCount: number }> {
+  const { backupsDir, snapshotsDir } = storePaths(filePath);
+  const [rolling, snapshots] = await Promise.all([
+    readJsonFilesNewestFirst(backupsDir),
+    readJsonFilesNewestFirst(snapshotsDir),
+  ]);
+  return { backupCount: rolling.length, snapshotCount: snapshots.length };
+}
+
+async function readStoreUnlocked(
+  filePath: string,
+  options: { quarantineOnCorrupt: boolean },
+): Promise<ReadStoreResult & { mainExisted: boolean; mainWasCorrupt: boolean }> {
+  const { mainPath } = storePaths(filePath);
+  const counts = await countBackups(filePath);
+
+  let raw: string | null = null;
+  try {
+    raw = await fs.readFile(mainPath, "utf8");
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException).code;
+    if (code !== "ENOENT") throw err;
+  }
+
+  if (raw === null) {
+    const recovered = await tryRecoverFromBackups(filePath);
+    if (recovered) {
+      return {
+        envelope: recovered.envelope,
+        filePath: mainPath,
+        ...counts,
+        recoveredFromBackup: recovered.source,
+        mainExisted: false,
+        mainWasCorrupt: false,
+      };
+    }
+    const empty = createEmptyPlannerData();
+    return {
+      envelope: buildEnvelope(empty, 0, ""),
+      filePath: mainPath,
+      ...counts,
+      mainExisted: false,
+      mainWasCorrupt: false,
+    };
+  }
+
+  const parsed = parseEnvelopeText(raw);
+  if (parsed.ok) {
+    return {
+      envelope: parsed.envelope,
+      filePath: mainPath,
+      ...counts,
+      mainExisted: true,
+      mainWasCorrupt: false,
+    };
+  }
+
+  let quarantinePath: string | undefined;
+  if (options.quarantineOnCorrupt) {
+    quarantinePath = await quarantineCorruptedFile(mainPath, raw).catch(() => undefined);
+  }
+  const recovered = await tryRecoverFromBackups(filePath);
+  if (recovered) {
+    return {
+      envelope: recovered.envelope,
+      filePath: mainPath,
+      ...counts,
+      recoveredFromBackup: recovered.source,
+      mainExisted: true,
+      mainWasCorrupt: true,
+    };
+  }
+
+  throw new CorruptedStoreError(
+    `主数据文件校验失败（${parsed.error}），且未找到可用备份。原文件已保留${quarantinePath ? `并隔离至 ${quarantinePath}` : ""}，为避免覆盖个人数据已阻止写入。`,
+    quarantinePath,
+  );
+}
+
+async function pruneRollingBackups(backupsDir: string): Promise<void> {
+  const files = await readJsonFilesNewestFirst(backupsDir);
+  if (files.length <= MAX_ROLLING_BACKUPS) return;
+  const stale = files.slice(MAX_ROLLING_BACKUPS);
+  await Promise.all(
+    stale.map((name) => fs.unlink(path.join(backupsDir, name)).catch(() => {})),
+  );
+}
+
+function sanitizeLabel(label: string): string {
+  const clean = label.replace(/[^a-zA-Z0-9_-]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 40);
+  return clean || "manual";
+}
+
+export async function readPlannerStore(
+  filePath = getDefaultDataFilePath(),
+): Promise<ReadStoreResult> {
+  const res = await readStoreUnlocked(filePath, { quarantineOnCorrupt: true });
+  return {
+    envelope: res.envelope,
+    filePath: res.filePath,
+    backupCount: res.backupCount,
+    snapshotCount: res.snapshotCount,
+    recoveredFromBackup: res.recoveredFromBackup,
+  };
+}
+
+export async function mutatePlannerStore(
+  operation: PlannerOperation,
+  filePath = getDefaultDataFilePath(),
+): Promise<ReadStoreResult & { createdId?: string }> {
+  return withFileLock(filePath, async () => {
+    const paths = storePaths(filePath);
+    const current = await readStoreUnlocked(filePath, { quarantineOnCorrupt: true });
+
+    const { next, changed, createdId } = applyPlannerOperation(
+      current.envelope.data,
+      operation,
+    );
+
+    // If main file was missing/corrupt and we recovered from backup, persist recovery even on no-op.
+    const shouldHealMain = !changed && current.recoveredFromBackup !== undefined;
+    if (!changed && !shouldHealMain) {
+      return {
+        envelope: current.envelope,
+        filePath: current.filePath,
+        backupCount: current.backupCount,
+        snapshotCount: current.snapshotCount,
+        recoveredFromBackup: current.recoveredFromBackup,
+        createdId,
+      };
+    }
+
+    const validated = validatePlannerData(next);
+    if (!validated.ok) {
+      throw new Error(`写入前校验失败，已中止保存: ${validated.error}`);
+    }
+
+    const hadContent =
+      current.envelope.data.lines.length > 0 || current.envelope.data.tasks.length > 0;
+    const ts = timestampSlug();
+
+    // Save pre-mutation backup whenever existing valid state is non-empty or already persisted.
+    if (current.mainExisted && !current.mainWasCorrupt) {
+      const backupFile = path.join(
+        paths.backupsDir,
+        `planner-${ts}-rev${current.envelope.revision}.json`,
+      );
+      await atomicWriteJson(backupFile, current.envelope);
+      await pruneRollingBackups(paths.backupsDir);
+    }
+
+    // Permanent non-pruned safety snapshots for high-impact operations.
+    if (hadContent && operation.op === "clearAll") {
+      const snapFile = path.join(
+        paths.snapshotsDir,
+        `planner-${ts}-rev${current.envelope.revision}-before-clear.json`,
+      );
+      await atomicWriteJson(snapFile, current.envelope);
+    } else if (hadContent && operation.op === "importMerge") {
+      const snapFile = path.join(
+        paths.snapshotsDir,
+        `planner-${ts}-rev${current.envelope.revision}-pre-import.json`,
+      );
+      await atomicWriteJson(snapFile, current.envelope);
+    }
+
+    const nextEnvelope = changed
+      ? buildEnvelope(validated.data, current.envelope.revision + 1, new Date().toISOString())
+      : current.envelope;
+
+    await atomicWriteJson(paths.mainPath, nextEnvelope);
+    await atomicWriteJson(paths.lastGoodPath, nextEnvelope);
+
+    const counts = await countBackups(filePath);
+    return {
+      envelope: nextEnvelope,
+      filePath: paths.mainPath,
+      ...counts,
+      createdId,
+    };
+  });
+}
+
+export async function createManualSnapshot(
+  label = "manual",
+  filePath = getDefaultDataFilePath(),
+): Promise<{
+  snapshotPath: string;
+  snapshotName: string;
+  revision: number;
+  backupCount: number;
+  snapshotCount: number;
+}> {
+  return withFileLock(filePath, async () => {
+    const paths = storePaths(filePath);
+    const current = await readStoreUnlocked(filePath, { quarantineOnCorrupt: true });
+    const snapshotName = `planner-${timestampSlug()}-rev${current.envelope.revision}-${sanitizeLabel(label)}.json`;
+    const snapshotPath = path.join(paths.snapshotsDir, snapshotName);
+    await atomicWriteJson(snapshotPath, current.envelope);
+    const counts = await countBackups(filePath);
+    return {
+      snapshotPath,
+      snapshotName,
+      revision: current.envelope.revision,
+      ...counts,
+    };
+  });
+}
+
+export async function listBackups(
+  filePath = getDefaultDataFilePath(),
+): Promise<BackupEntry[]> {
+  const { backupsDir, snapshotsDir } = storePaths(filePath);
+  const [rollingNames, snapshotNames] = await Promise.all([
+    readJsonFilesNewestFirst(backupsDir),
+    readJsonFilesNewestFirst(snapshotsDir),
+  ]);
+
+  const toEntries = async (
+    dir: string,
+    names: string[],
+    kind: "rolling" | "snapshot",
+  ): Promise<BackupEntry[]> => {
+    const out: BackupEntry[] = [];
+    for (const name of names) {
+      const st = await fs.stat(path.join(dir, name)).catch(() => null);
+      if (!st) continue;
+      out.push({ name, kind, size: st.size, mtimeMs: st.mtimeMs });
+    }
+    return out;
+  };
+
+  const [snapshots, rolling] = await Promise.all([
+    toEntries(snapshotsDir, snapshotNames, "snapshot"),
+    toEntries(backupsDir, rollingNames, "rolling"),
+  ]);
+  return [...snapshots, ...rolling];
+}

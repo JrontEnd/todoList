@@ -3,6 +3,7 @@
 import { Fragment, useState } from "react";
 import { byStart, subtaskSummary, type LineModel, type TaskModel } from "@/lib/derive";
 import { formatMD } from "@/lib/dates";
+import { plannerActions } from "@/lib/store";
 import { STATUS_LABEL, STATUS_ORDER, type Status } from "@/lib/types";
 import { AddLineForm } from "./AddLineForm";
 import { ColorDot, ProgressBar } from "./ui";
@@ -20,6 +21,20 @@ interface Props {
 export function BoardView({ lines, tasks, selectedId, onSelect }: Props) {
   const [expanded, setExpanded] = useState<Record<string, boolean>>({});
   const [addingLine, setAddingLine] = useState(false);
+  const [draggingId, setDraggingId] = useState<string | null>(null);
+  const [overKey, setOverKey] = useState<string | null>(null);
+
+  const draggingTask = draggingId
+    ? (tasks.find((t) => t.id === draggingId) ?? null)
+    : null;
+  const sourceKey = draggingTask
+    ? `${draggingTask.lineId}:${draggingTask.status}`
+    : null;
+
+  const clearDrag = () => {
+    setDraggingId(null);
+    setOverKey(null);
+  };
 
   return (
     <div className="overflow-hidden rounded-xl border border-edge bg-white">
@@ -54,19 +69,43 @@ export function BoardView({ lines, tasks, selectedId, onSelect }: Props) {
               </div>
               {STATUS_ORDER.map((status) => {
                 const key = `${line.id}:${status}`;
+                const cellTasks = tasks
+                  .filter((t) => t.lineId === line.id && t.status === status)
+                  .sort(byStart);
+                const canDrop = draggingTask !== null && key !== sourceKey;
                 return (
                   <Cell
                     key={key}
                     status={status}
-                    tasks={tasks
-                      .filter((t) => t.lineId === line.id && t.status === status)
-                      .sort(byStart)}
+                    tasks={cellTasks}
                     open={!!expanded[key]}
                     onToggle={() =>
                       setExpanded((prev) => ({ ...prev, [key]: !prev[key] }))
                     }
                     selectedId={selectedId}
                     onSelect={onSelect}
+                    draggingId={draggingId}
+                    canDrop={canDrop}
+                    isOver={canDrop && overKey === key}
+                    onDragStart={(taskId) => {
+                      setDraggingId(taskId);
+                      setOverKey(null);
+                    }}
+                    onDragEnd={clearDrag}
+                    onDragOverCell={() => {
+                      if (canDrop) setOverKey(key);
+                    }}
+                    onDragLeaveCell={() => {
+                      setOverKey((prev) => (prev === key ? null : prev));
+                    }}
+                    onDropTask={(taskId) => {
+                      if (status === "todo" && cellTasks.length >= TODO_CAP) {
+                        setExpanded((prev) => ({ ...prev, [key]: true }));
+                      }
+                      plannerActions.moveTask(taskId, line.id, status);
+                      onSelect(taskId);
+                      clearDrag();
+                    }}
                   />
                 );
               })}
@@ -79,17 +118,24 @@ export function BoardView({ lines, tasks, selectedId, onSelect }: Props) {
           </p>
         )}
       </div>
-      <div className="px-3.5 py-2.5">
+      <div className="flex flex-wrap items-center justify-between gap-2 px-3.5 py-2.5">
         {addingLine ? (
           <AddLineForm onDone={() => setAddingLine(false)} />
         ) : (
-          <button
-            type="button"
-            onClick={() => setAddingLine(true)}
-            className="min-h-10 rounded-lg border border-dashed border-[#C4C9D2] bg-white px-3.5 text-[13px] font-semibold text-ink-2 hover:bg-panel"
-          >
-            + 添加工作线
-          </button>
+          <>
+            <button
+              type="button"
+              onClick={() => setAddingLine(true)}
+              className="min-h-10 rounded-lg border border-dashed border-[#C4C9D2] bg-white px-3.5 text-[13px] font-semibold text-ink-2 hover:bg-panel"
+            >
+              + 添加工作线
+            </button>
+            {tasks.length > 0 && (
+              <span className="text-xs text-muted">
+                拖动任务卡片可跨列改状态或跨工作线移动
+              </span>
+            )}
+          </>
         )}
       </div>
     </div>
@@ -103,6 +149,14 @@ function Cell({
   onToggle,
   selectedId,
   onSelect,
+  draggingId,
+  canDrop,
+  isOver,
+  onDragStart,
+  onDragEnd,
+  onDragOverCell,
+  onDragLeaveCell,
+  onDropTask,
 }: {
   status: Status;
   tasks: TaskModel[];
@@ -110,29 +164,73 @@ function Cell({
   onToggle: () => void;
   selectedId: string | null;
   onSelect: (id: string) => void;
+  draggingId: string | null;
+  canDrop: boolean;
+  isOver: boolean;
+  onDragStart: (id: string) => void;
+  onDragEnd: () => void;
+  onDragOverCell: () => void;
+  onDragLeaveCell: () => void;
+  onDropTask: (id: string) => void;
 }) {
   const compact = status === "todo";
   const capped = compact && tasks.length > TODO_CAP;
   const shown = capped && !open ? tasks.slice(0, TODO_CAP) : tasks;
 
   return (
-    <div className="flex min-h-[92px] flex-wrap content-start gap-2 border-b border-l border-edge-soft bg-[#FCFCFD] p-2.5">
+    <div
+      onDragOver={(e) => {
+        if (!canDrop) return;
+        e.preventDefault();
+        e.dataTransfer.dropEffect = "move";
+        onDragOverCell();
+      }}
+      onDragLeave={(e) => {
+        if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+          onDragLeaveCell();
+        }
+      }}
+      onDrop={(e) => {
+        if (!canDrop) return;
+        e.preventDefault();
+        const taskId = e.dataTransfer.getData("text/plain") || draggingId;
+        if (taskId) onDropTask(taskId);
+      }}
+      className={`flex min-h-[92px] flex-wrap content-start gap-2 border-b border-l border-edge-soft p-2.5 transition-colors ${
+        isOver
+          ? "bg-[#EEF3FF] ring-2 ring-inset ring-accent/60"
+          : canDrop
+            ? "bg-[#F9FAFC]"
+            : "bg-[#FCFCFD]"
+      }`}
+    >
       {shown.map((t) =>
         compact ? (
           <CompactRow
             key={t.id}
             task={t}
             selected={t.id === selectedId}
+            dragging={t.id === draggingId}
             onSelect={onSelect}
+            onDragStart={onDragStart}
+            onDragEnd={onDragEnd}
           />
         ) : (
           <TaskCard
             key={t.id}
             task={t}
             selected={t.id === selectedId}
+            dragging={t.id === draggingId}
             onSelect={onSelect}
+            onDragStart={onDragStart}
+            onDragEnd={onDragEnd}
           />
         ),
+      )}
+      {isOver && shown.length === 0 && (
+        <div className="pointer-events-none flex min-h-[72px] w-full items-center justify-center rounded-lg border border-dashed border-accent/50 text-xs font-medium text-accent">
+          松手移到这里
+        </div>
       )}
       {capped && (
         <button
@@ -157,18 +255,40 @@ function selectedStyle(selected: boolean, color: string) {
 function CompactRow({
   task,
   selected,
+  dragging,
   onSelect,
+  onDragStart,
+  onDragEnd,
 }: {
   task: TaskModel;
   selected: boolean;
+  dragging: boolean;
   onSelect: (id: string) => void;
+  onDragStart: (id: string) => void;
+  onDragEnd: () => void;
 }) {
   return (
-    <button
-      type="button"
+    <div
+      role="button"
+      tabIndex={0}
       aria-pressed={selected}
+      draggable
       onClick={() => onSelect(task.id)}
-      className="flex min-h-9 w-full items-center gap-2 rounded-lg border border-edge bg-white px-2.5 text-left hover:border-[#C4C9D2]"
+      onKeyDown={(e) => {
+        if (e.key === "Enter" || e.key === " ") {
+          e.preventDefault();
+          onSelect(task.id);
+        }
+      }}
+      onDragStart={(e) => {
+        e.dataTransfer.effectAllowed = "move";
+        e.dataTransfer.setData("text/plain", task.id);
+        onDragStart(task.id);
+      }}
+      onDragEnd={onDragEnd}
+      className={`flex min-h-9 w-full cursor-grab select-none items-center gap-2 rounded-lg border border-edge bg-white px-2.5 text-left transition-opacity hover:border-[#C4C9D2] focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-accent active:cursor-grabbing ${
+        dragging ? "border-dashed opacity-40" : ""
+      }`}
       style={selectedStyle(selected, task.color)}
     >
       <ColorDot color={task.color} size={6} />
@@ -178,25 +298,47 @@ function CompactRow({
       <span className="flex-none text-xs text-muted">
         {formatMD(task.start)} 开始
       </span>
-    </button>
+    </div>
   );
 }
 
 function TaskCard({
   task,
   selected,
+  dragging,
   onSelect,
+  onDragStart,
+  onDragEnd,
 }: {
   task: TaskModel;
   selected: boolean;
+  dragging: boolean;
   onSelect: (id: string) => void;
+  onDragStart: (id: string) => void;
+  onDragEnd: () => void;
 }) {
   return (
-    <button
-      type="button"
+    <div
+      role="button"
+      tabIndex={0}
       aria-pressed={selected}
+      draggable
       onClick={() => onSelect(task.id)}
-      className="block max-w-full flex-[1_1_200px] rounded-[10px] border border-edge bg-white p-3 text-left shadow-[0_1px_2px_rgba(20,24,32,.06)] hover:border-[#C4C9D2]"
+      onKeyDown={(e) => {
+        if (e.key === "Enter" || e.key === " ") {
+          e.preventDefault();
+          onSelect(task.id);
+        }
+      }}
+      onDragStart={(e) => {
+        e.dataTransfer.effectAllowed = "move";
+        e.dataTransfer.setData("text/plain", task.id);
+        onDragStart(task.id);
+      }}
+      onDragEnd={onDragEnd}
+      className={`block max-w-full flex-[1_1_200px] cursor-grab select-none rounded-[10px] border border-edge bg-white p-3 text-left shadow-[0_1px_2px_rgba(20,24,32,.06)] transition-opacity hover:border-[#C4C9D2] focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-accent active:cursor-grabbing ${
+        dragging ? "border-dashed opacity-40" : ""
+      }`}
       style={selectedStyle(selected, task.color)}
     >
       <span className="block text-sm leading-[1.35] font-semibold">{task.title}</span>
@@ -210,6 +352,6 @@ function TaskCard({
       <span className="mt-2 block">
         <ProgressBar pct={task.pct} color={task.color} />
       </span>
-    </button>
+    </div>
   );
 }
