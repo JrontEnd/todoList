@@ -1,0 +1,88 @@
+export function ColorDot({
+  color,
+  size = 8,
+  square = false,
+}: {
+  color: string;
+  size?: number;
+  square?: boolean;
+}) {
+  return (
+    <span
+      aria-hidden="true"
+      className="inline-block flex-none"
+      style={{
+        width: size,
+        height: size,
+        borderRadius: square ? 3 : size / 2,
+        background: color,
+      }}
+    />
+  );
+}
+
+export function ProgressBar({
+  pct,
+  color,
+  height = 4,
+  label,
+}: {
+  pct: number;
+  color: string;
+  height?: number;
+  label?: string;
+}) {
+  return (
+    <span
+      role="progressbar"
+      aria-valuenow={pct}
+      aria-valuemin={0}
+      aria-valuemax={100}
+      aria-label={label}
+      className="block overflow-hidden bg-edge-soft"
+      style={{ height, borderRadius: height / 2 }}
+    >
+      <span
+        className="block h-full transition-[width] duration-300 motion-reduce:transition-none"
+        style={{ width: `${pct}%`, background: color, borderRadius: height / 2 }}
+      />
+    </span>
+  );
+}
+
+export function SubtaskCheck({
+  done,
+  color,
+  title,
+  onToggle,
+}: {
+  done: boolean;
+  color: string;
+  title: string;
+  onToggle: () => void;
+}) {
+  return (
+    <button
+      type="button"
+      role="checkbox"
+      aria-checked={done}
+      aria-label={`完成「${title}」`}
+      onClick={onToggle}
+      className="inline-flex size-6 flex-none items-center justify-center rounded-md border-[1.5px] text-[13px] leading-none text-white"
+      style={{
+        borderColor: done ? color : "#B8BEC8",
+        background: done ? color : "#FFFFFF",
+      }}
+    >
+      {done ? "✓" : ""}
+    </button>
+  );
+}
+
+export function SubtaskText({ done, children }: { done: boolean; children: React.ReactNode }) {
+  return (
+    <span className={done ? "text-[13px] text-faint line-through" : "text-[13px] text-ink"}>
+      {children}
+    </span>
+  );
+}

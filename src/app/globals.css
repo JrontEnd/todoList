@@ -1,0 +1,29 @@
+@import "tailwindcss";
+
+@theme {
+  --color-ink: #1a1d23;
+  --color-ink-2: #3a404c;
+  --color-muted: #5b6270;
+  --color-faint: #7a818e;
+  --color-edge: #e3e6eb;
+  --color-edge-soft: #eef0f3;
+  --color-panel: #fafbfc;
+  --color-page: #f5f6f8;
+  --color-accent: #2f5bea;
+  --color-accent-ink: #1f3fb0;
+  --color-today: #e5484d;
+}
+
+@theme inline {
+  --font-sans: var(--font-inter), "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei",
+    "Noto Sans SC", system-ui, sans-serif;
+}
+
+body {
+  background: var(--color-page);
+  color: var(--color-ink);
+}
+
+button:not(:disabled) {
+  cursor: pointer;
+}

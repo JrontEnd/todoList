@@ -1,0 +1,42 @@
+export type Status = "todo" | "doing" | "done";
+
+export const STATUS_ORDER: Status[] = ["todo", "doing", "done"];
+
+export const STATUS_LABEL: Record<Status, string> = {
+  todo: "待开始",
+  doing: "进行中",
+  done: "已完成",
+};
+
+export interface Subtask {
+  id: string;
+  title: string;
+  done: boolean;
+}
+
+export interface Task {
+  id: string;
+  lineId: string;
+  title: string;
+  owner: string;
+  /** 开始日期，YYYY-MM-DD */
+  start: string;
+  /** 截止日期，YYYY-MM-DD（含当天） */
+  end: string;
+  subtasks: Subtask[];
+  /** 没有子任务时使用的手动状态；有子任务时状态由子任务自动推算 */
+  manualStatus: Status;
+}
+
+export interface Line {
+  id: string;
+  name: string;
+  color: string;
+  lead: string;
+}
+
+export interface PlannerData {
+  version: 1;
+  lines: Line[];
+  tasks: Task[];
+}
