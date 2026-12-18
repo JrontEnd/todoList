@@ -1,0 +1,117 @@
+{
+  "manifestVersion": 2,
+  "id": "todolist-planner",
+  "name": "工作规划 TodoList",
+  "version": "0.1.0",
+  "description": "打通本地工作规划 TodoList 与 Orca 侧边栏、状态栏及 Agent 一键派发（原子写入 + 校验 + 自动备份）。",
+  "engines": {
+    "orca": ">=1.4.248"
+  },
+  "execution": "trusted-worker",
+  "pluginApi": 1,
+  "main": "src/worker.ts",
+  "contributes": {
+    "panels": [
+      {
+        "id": "planner",
+        "title": "工作规划",
+        "icon": "check",
+        "entry": "src/panel.tsx",
+        "ui": "components"
+      }
+    ],
+    "statusBarItems": [
+      {
+        "id": "todo-summary",
+        "text": "待办 …",
+        "icon": "check",
+        "tone": "neutral",
+        "tooltip": "工作规划 TodoList（点击刷新）",
+        "command": "todolist.refresh"
+      }
+    ],
+    "commands": [
+      {
+        "id": "todolist.refresh",
+        "title": "工作规划：刷新待办状态"
+      },
+      {
+        "id": "todolist.backup",
+        "title": "工作规划：立即创建永久数据备份快照"
+      }
+    ],
+    "events": [
+      {
+        "on": "agent.status.changed"
+      }
+    ],
+    "settings": [
+      {
+        "key": "dataFilePath",
+        "title": "共享数据文件路径",
+        "description": "留空默认使用 ~/.local/share/todolist-planner/planner.json（独立于 Git 工作区，网页端与 Orca 共同读写）。",
+        "type": "string",
+        "default": "",
+        "placeholder": "~/.local/share/todolist-planner/planner.json"
+      },
+      {
+        "key": "webAppUrl",
+        "title": "网页版工作规划地址",
+        "description": "在面板点击「网页看板」时于默认浏览器中打开的地址。",
+        "type": "string",
+        "default": "http://localhost:3000",
+        "placeholder": "http://localhost:3000"
+      },
+      {
+        "key": "defaultAgent",
+        "title": "默认派发 Agent",
+        "description": "一键派发任务时默认选中的 Orca Agent。",
+        "type": "string",
+        "default": "claude",
+        "enum": ["claude", "codex", "gemini", "antigravity", "opencode", "cursor"],
+        "enumLabels": ["Claude Code", "Codex", "Gemini", "Antigravity", "OpenCode", "Cursor"]
+      },
+      {
+        "key": "notifyOnAgentDone",
+        "title": "Agent 完成或等待确认时通知",
+        "description": "由任务派发的 Agent 进入 done 或 blocked 状态时发送桌面通知。",
+        "type": "boolean",
+        "default": true
+      },
+      {
+        "key": "autoMoveDoingOnDispatch",
+        "title": "派发时自动置为「进行中」",
+        "description": "对「待开始」的任务派发 Agent 时，自动将任务状态切换为「进行中」。",
+        "type": "boolean",
+        "default": true
+      },
+      {
+        "key": "autoMarkDoneOnAgentSuccess",
+        "title": "Agent 成功后自动标为「已完成」",
+        "description": "默认关闭，避免在未复核前自动关闭个人任务；开启后仅在 Agent 以 success 结束时自动完成。",
+        "type": "boolean",
+        "default": false
+      }
+    ]
+  },
+  "capabilities": [
+    {
+      "kind": "storage:own"
+    },
+    {
+      "kind": "settings:own"
+    },
+    {
+      "kind": "workspace:read"
+    },
+    {
+      "kind": "agent:read"
+    },
+    {
+      "kind": "agent:launch"
+    },
+    {
+      "kind": "notifications:show"
+    }
+  ]
+}

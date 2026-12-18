@@ -6,6 +6,7 @@ import { plannerActions } from "@/lib/store";
 export function AddLineForm({ onDone }: { onDone: () => void }) {
   const [name, setName] = useState("");
   const [lead, setLead] = useState("我");
+  const [background, setBackground] = useState("");
 
   return (
     <form
@@ -14,7 +15,7 @@ export function AddLineForm({ onDone }: { onDone: () => void }) {
         e.preventDefault();
         const trimmed = name.trim();
         if (!trimmed) return;
-        plannerActions.addLine(trimmed, lead.trim() || "我");
+        plannerActions.addLine(trimmed, lead.trim() || "我", background);
         onDone();
       }}
     >
@@ -35,6 +36,15 @@ export function AddLineForm({ onDone }: { onDone: () => void }) {
           value={lead}
           onChange={(e) => setLead(e.target.value)}
           className="min-h-10 w-32 rounded-lg border border-[#D5D9E0] px-3 text-[13px] text-ink"
+        />
+      </label>
+      <label className="flex flex-col gap-1 text-xs text-muted">
+        项目背景（可选，派发 Agent 时自动传入）
+        <input
+          value={background}
+          onChange={(e) => setBackground(e.target.value)}
+          placeholder="简述项目目标、技术栈或注意事项…"
+          className="min-h-10 w-72 rounded-lg border border-[#D5D9E0] px-3 text-[13px] text-ink"
         />
       </label>
       <button
