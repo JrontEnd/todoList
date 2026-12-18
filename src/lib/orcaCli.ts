@@ -3,8 +3,27 @@ import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
+import {
+  normalizeAgentState,
+  reconcileAgentDispatches,
+  stripSessionPrefix,
+  summarizeAgentMessage,
+  type AgentDispatchRecord,
+  type AgentDispatchesResponse,
+  type LiveOrcaAgentSnapshot,
+} from "./agentDispatches";
 import { buildModel, type TaskModel } from "./derive";
-import { expandHome, mutatePlannerStore, readPlannerStore } from "./plannerStorage";
+import {
+  readDispatchStore,
+  recordAgentDispatch,
+  saveReconciledDispatches,
+} from "./dispatchStorage";
+import {
+  expandHome,
+  getDefaultDataFilePath,
+  mutatePlannerStore,
+  readPlannerStore,
+} from "./plannerStorage";
 import { STATUS_LABEL, type Subtask } from "./types";
 
 const execFileAsync = promisify(execFile);
@@ -1124,13 +1143,78 @@ export async function dispatchTaskToOrca(input: WebDispatchRequest) {
     | { kind?: string; handle?: string }
     | undefined;
 
+  const rawHandle =
+    (typeof outcome?.handle === "string" && outcome.handle.trim()) ||
+    (typeof result.terminalId === "string" && result.terminalId.trim()) ||
+    (typeof result.agentTerminalHandle === "string" &&
+      result.agentTerminalHandle.trim()) ||
+    (typeof result.orcaSessionId === "string" && result.orcaSessionId.trim()) ||
+    "";
+  const effectiveHandle = rawHandle || `dispatch-${Date.now()}`;
+  const orcaSessionId = stripSessionPrefix(
+    (typeof result.orcaSessionId === "string" && result.orcaSessionId) ||
+      (typeof launch.orcaSessionId === "string" && launch.orcaSessionId) ||
+      (effectiveHandle.startsWith("orca_session_id:")
+        ? effectiveHandle
+        : undefined),
+  );
+  const outcomeKind =
+    typeof outcome?.kind === "string" ? outcome.kind.toLowerCase() : "";
+  const effectiveSurface: LaunchSurface =
+    outcomeKind.includes("chat") ||
+    outcomeKind.includes("structured") ||
+    effectiveHandle.startsWith("orca_session_id:")
+      ? "chat"
+      : surfaceFallbackNote
+        ? "terminal"
+        : (input.surface ?? "terminal");
+  const resolvedWorktreeId =
+    (typeof createdWorktree?.id === "string" && createdWorktree.id.trim()) ||
+    (typeof result.worktreeId === "string" && result.worktreeId.trim()) ||
+    branchMatch?.worktreeId ||
+    matchedWorktreeBranch?.worktreeId ||
+    matchedProject?.rootWorktreeId ||
+    undefined;
+  const resolvedWorkspaceName =
+    (typeof createdWorktree?.displayName === "string" &&
+      createdWorktree.displayName.trim()) ||
+    branchMatch?.worktreeName ||
+    matchedWorktreeBranch?.worktreeName ||
+    matchedProject?.name ||
+    path.basename(launchedPath) ||
+    launchedPath;
+
+  const now = Date.now();
+  const dispatchRecord: AgentDispatchRecord = {
+    id: effectiveHandle,
+    handle: effectiveHandle,
+    ...(orcaSessionId ? { orcaSessionId } : {}),
+    taskId: task.id,
+    taskTitle: task.title,
+    ...(subtask ? { subId: subtask.id, subtaskTitle: subtask.title } : {}),
+    ...(resolvedWorktreeId ? { worktreeId: resolvedWorktreeId } : {}),
+    workspaceName: resolvedWorkspaceName,
+    projectPath: launchedPath,
+    ...(launchedBranch ? { branch: launchedBranch } : {}),
+    ...(createdNewWorktree ? { createdBranch: true } : {}),
+    agent,
+    ...(resolved.displayModel ? { model: resolved.displayModel } : {}),
+    ...(resolved.displayEffort ? { effort: resolved.displayEffort } : {}),
+    surface: effectiveSurface,
+    state: "working",
+    isLive: true,
+    source: "dispatch",
+    launchedAt: now,
+    updatedAt: now,
+  };
+
+  await recordAgentDispatch(dispatchRecord).catch(() => {
+    // Best-effort persistence: never fail an already launched Orca agent.
+  });
+  cachedLiveAgents = null;
+
   return {
-    handle:
-      (typeof outcome?.handle === "string" && outcome.handle) ||
-      (typeof result.terminalId === "string" && result.terminalId) ||
-      (typeof result.agentTerminalHandle === "string" && result.agentTerminalHandle) ||
-      (typeof result.orcaSessionId === "string" && result.orcaSessionId) ||
-      "",
+    handle: rawHandle,
     projectPath: launchedPath,
     branch: launchedBranch,
     createdBranch: createdNewWorktree,
@@ -1138,6 +1222,277 @@ export async function dispatchTaskToOrca(input: WebDispatchRequest) {
     effort: resolved.displayEffort || null,
     model: resolved.displayModel || null,
     note: surfaceFallbackNote || null,
+    dispatch: dispatchRecord,
     store: updatedStore,
   };
+}
+
+interface RawPsAgent {
+  address?: string | null;
+  orcaSessionId?: string | null;
+  paneKey?: string | null;
+  state?: string | null;
+  agentType?: string | null;
+  prompt?: string | null;
+  toolName?: string | null;
+  lastAssistantMessage?: string | null;
+  interrupted?: boolean;
+  hasLivePty?: boolean;
+  stateStartedAt?: number;
+  updatedAt?: number;
+  programStatus?: {
+    state?: string | null;
+    message?: string | null;
+    observedAt?: number;
+  } | null;
+}
+
+interface RawPsWorktree {
+  worktreeId?: string;
+  path?: string;
+  displayName?: string;
+  branch?: string | null;
+  isArchived?: boolean;
+  agents?: RawPsAgent[];
+}
+
+interface LiveOrcaAgentsResult {
+  orcaReachable: boolean;
+  agents: LiveOrcaAgentSnapshot[];
+}
+
+const LIVE_AGENTS_CACHE_TTL_MS = 800;
+let cachedLiveAgents: { at: number; value: LiveOrcaAgentsResult } | null = null;
+let inFlightLiveAgents: Promise<LiveOrcaAgentsResult> | null = null;
+
+async function fetchLiveOrcaAgentsUncached(): Promise<LiveOrcaAgentsResult> {
+  try {
+    const parsed = await runOrcaJson(["worktree", "ps", "--limit", "100"], 8_000);
+    const rawWts = (
+      parsed.result as { worktrees?: RawPsWorktree[] } | undefined
+    )?.worktrees;
+    const agents: LiveOrcaAgentSnapshot[] = [];
+
+    for (const wt of rawWts ?? []) {
+      if (wt.isArchived) continue;
+      const wtPath =
+        typeof wt.path === "string" && wt.path.trim()
+          ? path.resolve(expandHome(wt.path.trim()))
+          : undefined;
+      if (wtPath && isInternalOrcaPath(wtPath)) continue;
+      const wtId =
+        typeof wt.worktreeId === "string" && wt.worktreeId.trim()
+          ? wt.worktreeId.trim()
+          : undefined;
+      const wtName =
+        (typeof wt.displayName === "string" && wt.displayName.trim()) ||
+        (wtPath ? path.basename(wtPath) : "") ||
+        "Orca";
+      const wtBranch = stripRefsHeads(wt.branch) ?? undefined;
+
+      for (const a of wt.agents ?? []) {
+        const address =
+          typeof a.address === "string" && a.address.trim()
+            ? a.address.trim()
+            : "";
+        const orcaSessionId = stripSessionPrefix(
+          (typeof a.orcaSessionId === "string" && a.orcaSessionId) ||
+            (address.startsWith("orca_session_id:") ? address : undefined),
+        );
+        const paneKey =
+          typeof a.paneKey === "string" && a.paneKey.trim()
+            ? a.paneKey.trim()
+            : undefined;
+        if (!address && !orcaSessionId && !paneKey) continue;
+
+        const surface: LaunchSurface =
+          address.startsWith("orca_session_id:") ||
+          paneKey?.startsWith("structured-agent-session-")
+            ? "chat"
+            : "terminal";
+        const state = normalizeAgentState(a.state);
+        const statusMessage =
+          summarizeAgentMessage(a.programStatus?.message) ??
+          summarizeAgentMessage(a.lastAssistantMessage);
+        const updatedAt =
+          typeof a.updatedAt === "number" && Number.isFinite(a.updatedAt)
+            ? a.updatedAt
+            : typeof a.programStatus?.observedAt === "number" &&
+                Number.isFinite(a.programStatus.observedAt)
+              ? a.programStatus.observedAt
+              : Date.now();
+
+        agents.push({
+          address:
+            address ||
+            (orcaSessionId ? `orca_session_id:${orcaSessionId}` : paneKey ?? ""),
+          ...(orcaSessionId ? { orcaSessionId } : {}),
+          ...(paneKey ? { paneKey } : {}),
+          state,
+          agent:
+            typeof a.agentType === "string" && a.agentType.trim()
+              ? a.agentType.trim()
+              : "agent",
+          ...(typeof a.prompt === "string" && a.prompt.trim()
+            ? { prompt: a.prompt }
+            : {}),
+          ...(typeof a.toolName === "string" && a.toolName.trim()
+            ? { toolName: a.toolName.trim() }
+            : {}),
+          ...(statusMessage ? { statusMessage } : {}),
+          ...(a.interrupted === true
+            ? { interrupted: true, outcome: "interruption" }
+            : {}),
+          ...(typeof a.hasLivePty === "boolean"
+            ? { hasLivePty: a.hasLivePty }
+            : {}),
+          surface,
+          ...(wtId ? { worktreeId: wtId } : {}),
+          workspaceName: wtName,
+          ...(wtPath ? { projectPath: wtPath } : {}),
+          ...(wtBranch ? { branch: wtBranch } : {}),
+          ...(typeof a.stateStartedAt === "number" &&
+          Number.isFinite(a.stateStartedAt)
+            ? { stateStartedAt: a.stateStartedAt }
+            : {}),
+          updatedAt,
+        });
+      }
+    }
+
+    return { orcaReachable: true, agents };
+  } catch {
+    return { orcaReachable: false, agents: [] };
+  }
+}
+
+export async function fetchLiveOrcaAgents(
+  options?: { fresh?: boolean },
+): Promise<LiveOrcaAgentsResult> {
+  const now = Date.now();
+  if (
+    !options?.fresh &&
+    cachedLiveAgents &&
+    now - cachedLiveAgents.at < LIVE_AGENTS_CACHE_TTL_MS
+  ) {
+    return cachedLiveAgents.value;
+  }
+  if (!inFlightLiveAgents) {
+    inFlightLiveAgents = fetchLiveOrcaAgentsUncached()
+      .then((value) => {
+        cachedLiveAgents = { at: Date.now(), value };
+        return value;
+      })
+      .finally(() => {
+        inFlightLiveAgents = null;
+      });
+  }
+  return inFlightLiveAgents;
+}
+
+export async function getLiveAgentDispatches(
+  plannerFilePath = getDefaultDataFilePath(),
+  options?: { fresh?: boolean },
+): Promise<AgentDispatchesResponse> {
+  const [storeResult, dispatchStore, live] = await Promise.all([
+    readPlannerStore(plannerFilePath).catch(() => null),
+    readDispatchStore(plannerFilePath),
+    fetchLiveOrcaAgents(options),
+  ]);
+
+  const tasks = storeResult ? buildModel(storeResult.envelope.data).tasks : [];
+  const now = Date.now();
+  const reconciled = reconcileAgentDispatches({
+    persisted: dispatchStore.dispatches,
+    dismissedKeys: dispatchStore.dismissedKeys,
+    liveAgents: live.agents,
+    orcaReachable: live.orcaReachable,
+    tasks,
+    now,
+  });
+
+  if (reconciled.persistedChanged) {
+    await saveReconciledDispatches(
+      (latest) => {
+        const latestRec = reconcileAgentDispatches({
+          persisted: latest.dispatches,
+          dismissedKeys: latest.dismissedKeys,
+          liveAgents: live.agents,
+          orcaReachable: live.orcaReachable,
+          tasks,
+          now,
+        });
+        return {
+          dispatches: latestRec.nextPersisted,
+          changed: latestRec.persistedChanged,
+        };
+      },
+      plannerFilePath,
+    ).catch(() => {
+      // Never fail status polling if background persistence lock contends.
+    });
+  }
+
+  return {
+    dispatches: reconciled.merged,
+    orcaReachable: live.orcaReachable,
+    updatedAt: new Date(now).toISOString(),
+  };
+}
+
+function formatSelectorForWorktree(wtId: string): string {
+  if (
+    wtId.startsWith("identity:") ||
+    wtId.startsWith("folder:") ||
+    wtId.startsWith("id:") ||
+    wtId.startsWith("path:")
+  ) {
+    return wtId;
+  }
+  if (wtId.includes("::")) return `id:${wtId}`;
+  return wtId;
+}
+
+export async function focusOrcaAgent(input: {
+  handle?: string;
+  worktreeId?: string;
+  projectPath?: string;
+  surface?: LaunchSurface;
+}): Promise<{ ok: true; method: "terminal" | "worktree" }> {
+  const handle = input.handle?.trim() ?? "";
+  if (handle.startsWith("term_")) {
+    try {
+      await runOrcaJson(["terminal", "switch", "--terminal", handle], 8_000);
+      return { ok: true, method: "terminal" };
+    } catch {
+      // Fallback to activating its worktree when terminal handle changed or closed.
+    }
+  }
+
+  const wtId = input.worktreeId?.trim() ?? "";
+  const projPath = input.projectPath?.trim() ?? "";
+  const selectors: string[] = [];
+  if (wtId) selectors.push(formatSelectorForWorktree(wtId));
+  if (projPath) {
+    const abs = path.resolve(expandHome(projPath));
+    const pathSel = `path:${abs}`;
+    if (!selectors.includes(pathSel)) selectors.push(pathSel);
+  }
+
+  let lastError: Error | null = null;
+  for (const selector of selectors) {
+    try {
+      await runOrcaJson(["worktree", "activate", "--worktree", selector], 10_000);
+      return { ok: true, method: "worktree" };
+    } catch (err) {
+      lastError = err instanceof Error ? err : new Error(String(err));
+    }
+  }
+
+  if (lastError && /folder/i.test(lastError.message)) {
+    throw new Error("普通文件夹工作区暂不支持 CLI 直接跳转，请在 Orca 侧边栏切换查看。");
+  }
+  throw new Error(
+    lastError?.message || "未找到对应的 Orca 终端或工作区，可能已被关闭。",
+  );
 }

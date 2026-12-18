@@ -157,8 +157,12 @@ export interface DispatchPrefs extends DispatchPrefEntry {
   byLine?: Record<string, DispatchPrefEntry>
 }
 
+export type AgentLiveState = 'working' | 'blocked' | 'waiting' | 'done' | 'closed'
+
 export interface DispatchRecord {
   terminalId: string
+  orcaSessionId?: string
+  paneKey?: string
   taskId: string
   taskTitle: string
   subId?: string
@@ -171,10 +175,46 @@ export interface DispatchRecord {
   agent: string
   effort?: string
   model?: string
-  agentState: 'working' | 'blocked' | 'waiting' | 'done'
+  surface?: LaunchSurface
+  agentState: AgentLiveState
   outcome?: string
+  statusMessage?: string
+  toolName?: string
+  isLive?: boolean
+  source?: 'dispatch' | 'discovered'
   launchedAt: number
   updatedAt: number
+}
+
+export function stripSessionPrefix(raw?: string | null): string | undefined {
+  const trimmed = raw?.trim()
+  if (!trimmed) return undefined
+  const cleaned = trimmed.replace(/^orca_session_id:/, '').trim()
+  return cleaned || undefined
+}
+
+export function agentStatePriority(state: AgentLiveState): number {
+  switch (state) {
+    case 'blocked':
+      return 5
+    case 'working':
+      return 4
+    case 'waiting':
+      return 3
+    case 'done':
+      return 2
+    case 'closed':
+      return 1
+  }
+}
+
+export function sortDispatches(records: DispatchRecord[]): DispatchRecord[] {
+  return [...records].sort((a, b) => {
+    const pDiff = agentStatePriority(b.agentState) - agentStatePriority(a.agentState)
+    if (pDiff !== 0) return pDiff
+    if (b.updatedAt !== a.updatedAt) return b.updatedAt - a.updatedAt
+    return b.launchedAt - a.launchedAt
+  })
 }
 
 export interface WorkspaceOption {

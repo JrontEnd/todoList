@@ -796,3 +796,117 @@ test('auto-names new branch when newBranch is omitted, registers unregistered gi
   assert.deepEqual(worker.refusals, [])
   await worker.deactivate()
 })
+
+test('shares agent-dispatches.json with web app, matches agent.status.changed by sessionId/paneKey, and focuses live agents', async () => {
+  const { dir, filePath } = await makeTempFile()
+  const cliCalls: Array<{ command: string; args: string[] }> = []
+  setCliRunnerForTests(async (command, args) => {
+    cliCalls.push({ command, args })
+    if (args[0] === 'terminal' && args[1] === 'switch') {
+      return { stdout: JSON.stringify({ ok: true, result: { switched: true } }), stderr: '' }
+    }
+    if (args[0] === 'worktree' && args[1] === 'activate') {
+      return { stdout: JSON.stringify({ ok: true, result: { activated: true } }), stderr: '' }
+    }
+    return { stdout: JSON.stringify({ ok: true, result: {} }), stderr: '' }
+  })
+
+  // Pre-seed a web-dispatched agent record in shared agent-dispatches.json.
+  const sharedPath = path.join(dir, 'agent-dispatches.json')
+  await fs.writeFile(
+    sharedPath,
+    JSON.stringify(
+      {
+        schemaVersion: 1,
+        revision: 1,
+        updatedAt: '2026-12-17T12:00:00.000Z',
+        dispatches: [
+          {
+            id: 'orca_session_id:sess-web-99',
+            handle: 'orca_session_id:sess-web-99',
+            orcaSessionId: 'sess-web-99',
+            taskId: 't1',
+            taskTitle: '打通 todo 和 orca',
+            subId: 's1',
+            subtaskTitle: '支持关联agent任务状态显示',
+            worktreeId: 'repo::/tmp/wt/feat-agent-connect',
+            workspaceName: 'feat-agent-connect',
+            projectPath: '/tmp/wt/feat-agent-connect',
+            branch: 'feat/agent-connect',
+            agent: 'antigravity',
+            model: 'Gemini 4 Neon',
+            effort: 'xhigh',
+            surface: 'chat',
+            state: 'working',
+            isLive: true,
+            source: 'dispatch',
+            launchedAt: 1000,
+            updatedAt: 1000
+          }
+        ],
+        dismissedKeys: []
+      },
+      null,
+      2
+    ),
+    'utf8'
+  )
+
+  const host = mockHost({
+    settings: {
+      dataFilePath: filePath,
+      notifyOnAgentDone: true,
+      autoMarkDoneOnAgentSuccess: false
+    },
+    results: {
+      'statusBar.update': { ok: true },
+      'notifications.show': { delivered: true }
+    }
+  })
+
+  const worker = await mountWorker(main, { host })
+  const initial = await worker.request('planner.get')
+  assert.equal(initial.dispatches.length, 1)
+  assert.equal(initial.dispatches[0].terminalId, 'orca_session_id:sess-web-99')
+  assert.equal(initial.dispatches[0].agentState, 'working')
+  assert.equal(initial.dispatches[0].branch, 'feat/agent-connect')
+
+  // Emit status change matching by sessionId (without terminalId matching).
+  await worker.emit('agent.status.changed', {
+    workspaceId: 'repo::/tmp/wt/feat-agent-connect',
+    paneKey: 'pane-chat-99',
+    sessionId: 'sess-web-99',
+    state: 'blocked',
+    receivedAt: 2500
+  })
+
+  const afterBlocked = await worker.request('planner.get')
+  assert.equal(afterBlocked.dispatches[0].agentState, 'blocked')
+  assert.equal(afterBlocked.dispatches[0].paneKey, 'pane-chat-99')
+  assert.equal(host.callsOf('notifications.show').length, 1)
+
+  // Verify update persisted back to shared agent-dispatches.json for the web app.
+  const persistedRaw = JSON.parse(await fs.readFile(sharedPath, 'utf8')) as {
+    dispatches: Array<{ state: string; paneKey?: string }>
+  }
+  assert.equal(persistedRaw.dispatches[0].state, 'blocked')
+  assert.equal(persistedRaw.dispatches[0].paneKey, 'pane-chat-99')
+
+  // Focus terminal handle uses `orca terminal switch`; chat handle falls back to `worktree activate`.
+  const termFocus = await worker.request('planner.focus', {
+    terminalId: 'term_abc',
+    workspaceId: 'repo::/tmp/wt/feat-agent-connect'
+  })
+  assert.equal(termFocus.method, 'terminal')
+
+  const chatFocus = await worker.request('planner.focus', {
+    terminalId: 'orca_session_id:sess-web-99',
+    workspaceId: 'repo::/tmp/wt/feat-agent-connect'
+  })
+  assert.equal(chatFocus.method, 'worktree')
+  assert.ok(cliCalls.some((c) => c.args[0] === 'terminal' && c.args[1] === 'switch'))
+  assert.ok(cliCalls.some((c) => c.args[0] === 'worktree' && c.args[1] === 'activate'))
+
+  assert.deepEqual(worker.refusals, [])
+  await worker.deactivate()
+})

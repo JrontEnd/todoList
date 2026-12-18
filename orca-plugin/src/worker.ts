@@ -6,13 +6,16 @@ import type { JsonValue, OrcaWorkerApi } from 'orca/worker'
 import {
   buildModel,
   createEmptyPlannerData,
+  sortDispatches,
   STATUS_LABEL,
+  stripSessionPrefix,
   type BranchMode,
   type BranchOption,
   type DispatchPrefEntry,
   type DispatchPrefs,
   type DispatchRecord,
   type EffortLevel,
+  type LaunchSurface,
   type PlannerOperation,
   type PlannerStatePayload,
   type ProjectOption,
@@ -25,6 +28,7 @@ import {
   DEFAULT_MODEL_CATALOG,
   ensureProjectRegisteredInOrca,
   FALLBACK_AGENTS,
+  focusAgentViaCli,
   launchAgentViaCli,
   listGitBranches,
   listInstalledAgents,
@@ -39,8 +43,11 @@ import {
   isMemoryPath,
   mutatePlannerStore,
   readPlannerStore,
+  readSharedDispatches,
   resolveDataFilePath,
-  statSignature
+  statDispatchesSignature,
+  statSignature,
+  writeSharedDispatches
 } from './storage'
 
 const DISPATCHES_KEY = 'dispatches'
@@ -98,12 +105,15 @@ function parseDispatches(raw: JsonValue | null): DispatchRecord[] {
       (r.agentState === 'working' ||
         r.agentState === 'blocked' ||
         r.agentState === 'waiting' ||
-        r.agentState === 'done') &&
+        r.agentState === 'done' ||
+        r.agentState === 'closed') &&
       typeof r.launchedAt === 'number' &&
       typeof r.updatedAt === 'number'
     ) {
       out.push({
         terminalId: r.terminalId,
+        orcaSessionId: typeof r.orcaSessionId === 'string' ? r.orcaSessionId : undefined,
+        paneKey: typeof r.paneKey === 'string' ? r.paneKey : undefined,
         taskId: r.taskId,
         taskTitle: r.taskTitle,
         subId: typeof r.subId === 'string' ? r.subId : undefined,
@@ -116,8 +126,14 @@ function parseDispatches(raw: JsonValue | null): DispatchRecord[] {
         agent: r.agent,
         effort: typeof r.effort === 'string' ? r.effort : undefined,
         model: typeof r.model === 'string' ? r.model : undefined,
+        surface:
+          r.surface === 'chat' || r.surface === 'terminal' ? r.surface : undefined,
         agentState: r.agentState,
         outcome: typeof r.outcome === 'string' ? r.outcome : undefined,
+        statusMessage: typeof r.statusMessage === 'string' ? r.statusMessage : undefined,
+        toolName: typeof r.toolName === 'string' ? r.toolName : undefined,
+        isLive: typeof r.isLive === 'boolean' ? r.isLive : undefined,
+        source: r.source === 'discovered' ? 'discovered' : undefined,
         launchedAt: r.launchedAt,
         updatedAt: r.updatedAt
       })
@@ -126,9 +142,42 @@ function parseDispatches(raw: JsonValue | null): DispatchRecord[] {
   return out.slice(0, MAX_DISPATCHES)
 }
 
-async function loadDispatches(orca: OrcaWorkerApi): Promise<DispatchRecord[]> {
+function dispatchMatchesEvent(
+  record: DispatchRecord,
+  payload: { terminalId?: string; sessionId?: string; paneKey?: string }
+): boolean {
+  if (payload.terminalId && record.terminalId === payload.terminalId) return true
+  const payloadSid = stripSessionPrefix(payload.sessionId)
+  const recordSid =
+    stripSessionPrefix(record.orcaSessionId) ??
+    (record.terminalId.startsWith('orca_session_id:')
+      ? stripSessionPrefix(record.terminalId)
+      : undefined)
+  if (payloadSid && recordSid && payloadSid === recordSid) return true
+  if (payload.paneKey && record.paneKey && record.paneKey === payload.paneKey) return true
+  return false
+}
+
+async function loadDispatches(
+  orca: OrcaWorkerApi,
+  filePath?: string
+): Promise<DispatchRecord[]> {
+  if (filePath && !isMemoryPath(filePath)) {
+    try {
+      const sig = await statDispatchesSignature(filePath)
+      if (sig !== 'missing') {
+        const shared = await readSharedDispatches(filePath)
+        return sortDispatches(shared).slice(0, MAX_DISPATCHES)
+      }
+    } catch {
+      // Fall back to plugin storage if shared file cannot be read.
+    }
+  }
   try {
-    return parseDispatches(await orca.storage.get(DISPATCHES_KEY))
+    return sortDispatches(parseDispatches(await orca.storage.get(DISPATCHES_KEY))).slice(
+      0,
+      MAX_DISPATCHES
+    )
   } catch {
     return []
   }
@@ -136,11 +185,14 @@ async function loadDispatches(orca: OrcaWorkerApi): Promise<DispatchRecord[]> {
 
 async function saveDispatches(
   orca: OrcaWorkerApi,
-  records: DispatchRecord[]
+  records: DispatchRecord[],
+  filePath?: string
 ): Promise<void> {
   const capped = records.slice(0, MAX_DISPATCHES)
   const serialized: JsonValue = capped.map((d) => ({
     terminalId: d.terminalId,
+    ...(d.orcaSessionId !== undefined ? { orcaSessionId: d.orcaSessionId } : {}),
+    ...(d.paneKey !== undefined ? { paneKey: d.paneKey } : {}),
     taskId: d.taskId,
     taskTitle: d.taskTitle,
     ...(d.subId !== undefined ? { subId: d.subId } : {}),
@@ -153,12 +205,22 @@ async function saveDispatches(
     agent: d.agent,
     ...(d.effort !== undefined ? { effort: d.effort } : {}),
     ...(d.model !== undefined ? { model: d.model } : {}),
+    ...(d.surface !== undefined ? { surface: d.surface } : {}),
     agentState: d.agentState,
     ...(d.outcome !== undefined ? { outcome: d.outcome } : {}),
+    ...(d.statusMessage !== undefined ? { statusMessage: d.statusMessage } : {}),
+    ...(d.toolName !== undefined ? { toolName: d.toolName } : {}),
+    ...(d.isLive !== undefined ? { isLive: d.isLive } : {}),
+    ...(d.source !== undefined ? { source: d.source } : {}),
     launchedAt: d.launchedAt,
     updatedAt: d.updatedAt
   }))
   await orca.storage.set(DISPATCHES_KEY, serialized)
+  if (filePath && !isMemoryPath(filePath)) {
+    await writeSharedDispatches(capped, filePath).catch(() => {
+      // Keep plugin storage updated even if shared file lock contends briefly.
+    })
+  }
 }
 
 function isEffortValue(value: unknown): value is '' | EffortLevel {
@@ -305,7 +367,7 @@ async function loadStatePayload(
   orca: OrcaWorkerApi,
   filePath: string
 ): Promise<PlannerStatePayload> {
-  const dispatches = await loadDispatches(orca)
+  const dispatches = await loadDispatches(orca, filePath)
   try {
     const store = await readPlannerStore(filePath)
     return {
@@ -617,6 +679,7 @@ async function buildProjectsAndWorkspaces(
 
 export default function activate(orca: OrcaWorkerApi): void {
   let lastSig = ''
+  let lastDispatchSig = ''
   let lastFilePath = ''
 
   async function currentFilePath(): Promise<string> {
@@ -629,6 +692,7 @@ export default function activate(orca: OrcaWorkerApi): void {
     const state = await loadStatePayload(orca, filePath)
     lastFilePath = filePath
     lastSig = await statSignature(filePath)
+    lastDispatchSig = await statDispatchesSignature(filePath)
     await updateStatusBar(orca, state)
     if (forceBroadcast) {
       orca.panels.post('planner.changed', state)
@@ -647,13 +711,21 @@ export default function activate(orca: OrcaWorkerApi): void {
     void (async () => {
       const filePath = await currentFilePath()
       if (isMemoryPath(filePath)) return
-      const sig = await statSignature(filePath)
+      const [sig, dispatchSig] = await Promise.all([
+        statSignature(filePath),
+        statDispatchesSignature(filePath)
+      ])
       if (filePath !== lastFilePath || sig !== lastSig) {
         lastFilePath = filePath
         lastSig = sig
+        lastDispatchSig = dispatchSig
         const state = await loadStatePayload(orca, filePath)
         await updateStatusBar(orca, state)
         orca.panels.post('planner.changed', state)
+      } else if (dispatchSig !== lastDispatchSig) {
+        lastDispatchSig = dispatchSig
+        const dispatches = await loadDispatches(orca, filePath)
+        orca.panels.post('planner.dispatchUpdated', { dispatches })
       }
     })().catch(() => {})
   }, POLL_INTERVAL_MS)
@@ -670,6 +742,7 @@ export default function activate(orca: OrcaWorkerApi): void {
     const state = await loadStatePayload(orca, filePath)
     lastFilePath = filePath
     lastSig = await statSignature(filePath)
+    lastDispatchSig = await statDispatchesSignature(filePath)
     await updateStatusBar(orca, state)
     return state
   })
@@ -677,7 +750,7 @@ export default function activate(orca: OrcaWorkerApi): void {
   orca.panels.handle('planner.mutate', async ({ op }: { op: PlannerOperation }) => {
     const filePath = await currentFilePath()
     const result = await mutatePlannerStore(op, filePath)
-    const dispatches = await loadDispatches(orca)
+    const dispatches = await loadDispatches(orca, filePath)
     const state: PlannerStatePayload = {
       data: result.envelope.data,
       revision: result.envelope.revision,
@@ -691,6 +764,7 @@ export default function activate(orca: OrcaWorkerApi): void {
     }
     lastFilePath = filePath
     lastSig = await statSignature(filePath)
+    lastDispatchSig = await statDispatchesSignature(filePath)
     await updateStatusBar(orca, state)
     orca.panels.post('planner.changed', state)
     return state
@@ -944,6 +1018,8 @@ export default function activate(orca: OrcaWorkerApi): void {
         !matchedWorkspace
 
       let terminalId = ''
+      let launchedSessionId: string | undefined
+      let launchedSurface: LaunchSurface | undefined = surface
       let resolvedWorkspaceId = matchedWorkspace?.id ?? resolvedProjectPath
       let workspaceName =
         matchedProject?.name ??
@@ -975,6 +1051,8 @@ export default function activate(orca: OrcaWorkerApi): void {
           focus: focus === true
         })
         terminalId = launched.handle
+        launchedSessionId = launched.orcaSessionId
+        launchedSurface = launched.surface ?? launchedSurface
         if (launched.worktreeId) resolvedWorkspaceId = launched.worktreeId
         if (launched.worktreePath) dispatchProjectPath = launched.worktreePath
         if (launched.worktreeName) workspaceName = launched.worktreeName
@@ -1039,6 +1117,8 @@ export default function activate(orca: OrcaWorkerApi): void {
           }
         }
         terminalId = launched.handle
+        launchedSessionId = launched.orcaSessionId
+        launchedSurface = launched.surface ?? launchedSurface
       } else {
         const launched = await orca.host.call('agent.launch', {
           workspaceId: matchedWorkspace!.id,
@@ -1046,6 +1126,7 @@ export default function activate(orca: OrcaWorkerApi): void {
           prompt
         })
         terminalId = launched.terminalId
+        launchedSurface = 'terminal'
       }
 
       await saveDispatchPrefs(orca, task.lineId, {
@@ -1058,8 +1139,13 @@ export default function activate(orca: OrcaWorkerApi): void {
       }).catch(() => {})
 
       const now = Date.now()
+      const inferredSid = stripSessionPrefix(
+        launchedSessionId ??
+          (terminalId.startsWith('orca_session_id:') ? terminalId : undefined)
+      )
       const dispatch: DispatchRecord = {
         terminalId,
+        ...(inferredSid ? { orcaSessionId: inferredSid } : {}),
         taskId: task.id,
         taskTitle: task.title,
         ...(subtask ? { subId: subtask.id, subtaskTitle: subtask.title } : {}),
@@ -1071,17 +1157,21 @@ export default function activate(orca: OrcaWorkerApi): void {
         agent: chosenAgent,
         ...(resolved.displayEffort ? { effort: resolved.displayEffort } : {}),
         ...(resolved.displayModel ? { model: resolved.displayModel } : {}),
+        ...(launchedSurface ? { surface: launchedSurface } : {}),
         agentState: 'working',
+        isLive: true,
+        source: 'dispatch',
         launchedAt: now,
         updatedAt: now
       }
 
-      const existing = await loadDispatches(orca)
+      const existing = await loadDispatches(orca, filePath)
       const nextDispatches = [
         dispatch,
         ...existing.filter((d) => d.terminalId !== dispatch.terminalId)
       ].slice(0, MAX_DISPATCHES)
-      await saveDispatches(orca, nextDispatches)
+      await saveDispatches(orca, nextDispatches, filePath)
+      lastDispatchSig = await statDispatchesSignature(filePath)
 
       // Optionally move todo -> doing using atomic locked mutation.
       let finalState: PlannerStatePayload
@@ -1118,22 +1208,37 @@ export default function activate(orca: OrcaWorkerApi): void {
     }
   )
 
+  orca.panels.handle('planner.focus', async ({ terminalId, workspaceId, projectPath }) => {
+    return focusAgentViaCli({
+      handle: terminalId,
+      worktreeId: workspaceId,
+      projectPath
+    })
+  })
+
   orca.events.on('agent.status.changed', async (payload) => {
-    if (!payload.terminalId) return
-    const existing = await loadDispatches(orca)
-    const idx = existing.findIndex((d) => d.terminalId === payload.terminalId)
+    if (!payload.terminalId && !payload.sessionId && !payload.paneKey) return
+    const filePath = await currentFilePath()
+    const existing = await loadDispatches(orca, filePath)
+    const idx = existing.findIndex((d) => dispatchMatchesEvent(d, payload))
     if (idx === -1) return
 
     const current = existing[idx]
     const outcome = payload.mainAgent?.outcome
+    const nextSid = stripSessionPrefix(payload.sessionId) ?? current.orcaSessionId
+    const nextPaneKey = payload.paneKey?.trim() || current.paneKey
     const updated: DispatchRecord = {
       ...current,
+      ...(nextSid ? { orcaSessionId: nextSid } : {}),
+      ...(nextPaneKey ? { paneKey: nextPaneKey } : {}),
       agentState: payload.state,
       outcome: outcome ?? current.outcome,
+      isLive: true,
       updatedAt: payload.receivedAt || Date.now()
     }
     const nextDispatches = existing.map((d, i) => (i === idx ? updated : d))
-    await saveDispatches(orca, nextDispatches)
+    await saveDispatches(orca, nextDispatches, filePath)
+    lastDispatchSig = await statDispatchesSignature(filePath)
     orca.panels.post('planner.dispatchUpdated', { dispatches: nextDispatches })
 
     const settings = await readSettings(orca)

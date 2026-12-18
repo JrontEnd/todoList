@@ -518,6 +518,8 @@ export interface CliLaunchInput {
 
 export interface CliLaunchOutput {
   handle: string
+  orcaSessionId?: string
+  surface?: LaunchSurface
   outcomeKind?: string
   worktreeId?: string
   worktreePath?: string
@@ -550,6 +552,7 @@ export async function launchAgentViaCli(input: CliLaunchInput): Promise<CliLaunc
   }
 
   let parsed: Record<string, unknown>
+  let resolvedSurface: LaunchSurface | undefined = input.surface
   try {
     parsed = await runOrcaJson(buildArgs(input.surface), 25_000)
   } catch (err) {
@@ -558,6 +561,7 @@ export async function launchAgentViaCli(input: CliLaunchInput): Promise<CliLaunc
       err instanceof Error &&
       /chat|surface|unsupported/i.test(err.message)
     ) {
+      resolvedSurface = 'terminal'
       parsed = await runOrcaJson(buildArgs('terminal'), 25_000)
     } else {
       throw err
@@ -576,10 +580,24 @@ export async function launchAgentViaCli(input: CliLaunchInput): Promise<CliLaunc
     (typeof result.agentTerminalHandle === 'string' && result.agentTerminalHandle) ||
     (typeof result.orcaSessionId === 'string' && result.orcaSessionId) ||
     `cli-${Date.now()}`
+  const rawSid =
+    (typeof result.orcaSessionId === 'string' && result.orcaSessionId) ||
+    (typeof launch.orcaSessionId === 'string' && launch.orcaSessionId) ||
+    (handle.startsWith('orca_session_id:') ? handle : '')
+  const orcaSessionId = rawSid.replace(/^orca_session_id:/, '').trim() || undefined
+  const outcomeKind = typeof outcome?.kind === 'string' ? outcome.kind : undefined
+  const inferredSurface: LaunchSurface =
+    outcomeKind?.toLowerCase().includes('chat') ||
+    outcomeKind?.toLowerCase().includes('structured') ||
+    handle.startsWith('orca_session_id:')
+      ? 'chat'
+      : (resolvedSurface ?? 'terminal')
 
   return {
     handle,
-    outcomeKind: typeof outcome?.kind === 'string' ? outcome.kind : undefined
+    ...(orcaSessionId ? { orcaSessionId } : {}),
+    surface: inferredSurface,
+    outcomeKind
   }
 }
 
@@ -664,6 +682,7 @@ export async function createWorktreeAndLaunchViaCli(
   }
 
   let parsed: Record<string, unknown>
+  let resolvedSurface: LaunchSurface | undefined = input.surface
   try {
     parsed = await runOrcaJson(buildArgs(input.surface), 60_000)
   } catch (err) {
@@ -672,6 +691,7 @@ export async function createWorktreeAndLaunchViaCli(
       err instanceof Error &&
       /chat|surface|unsupported/i.test(err.message)
     ) {
+      resolvedSurface = 'terminal'
       parsed = await runOrcaJson(buildArgs('terminal'), 60_000)
     } else {
       throw err
@@ -699,6 +719,19 @@ export async function createWorktreeAndLaunchViaCli(
     (typeof result.orcaSessionId === 'string' && result.orcaSessionId) ||
     `cli-wt-${Date.now()}`
 
+  const rawSid =
+    (typeof result.orcaSessionId === 'string' && result.orcaSessionId) ||
+    (typeof launch.orcaSessionId === 'string' && launch.orcaSessionId) ||
+    (handle.startsWith('orca_session_id:') ? handle : '')
+  const orcaSessionId = rawSid.replace(/^orca_session_id:/, '').trim() || undefined
+  const outcomeKind = typeof outcome?.kind === 'string' ? outcome.kind : undefined
+  const inferredSurface: LaunchSurface =
+    outcomeKind?.toLowerCase().includes('chat') ||
+    outcomeKind?.toLowerCase().includes('structured') ||
+    handle.startsWith('orca_session_id:')
+      ? 'chat'
+      : (resolvedSurface ?? 'terminal')
+
   const rawCreatedBranch =
     typeof createdWt?.branch === 'string'
       ? createdWt.branch.trim().replace(/^refs\/heads\//, '')
@@ -706,7 +739,9 @@ export async function createWorktreeAndLaunchViaCli(
 
   return {
     handle,
-    outcomeKind: typeof outcome?.kind === 'string' ? outcome.kind : undefined,
+    ...(orcaSessionId ? { orcaSessionId } : {}),
+    surface: inferredSurface,
+    outcomeKind,
     worktreeId:
       typeof createdWt?.id === 'string' && createdWt.id.trim()
         ? createdWt.id.trim()
@@ -721,4 +756,59 @@ export async function createWorktreeAndLaunchViaCli(
         : undefined,
     branch: rawCreatedBranch || input.newBranch?.trim() || undefined
   }
+}
+
+export async function focusAgentViaCli(input: {
+  handle?: string
+  worktreeId?: string
+  projectPath?: string
+}): Promise<{ ok: true; method: 'terminal' | 'worktree' }> {
+  const handle = input.handle?.trim() ?? ''
+  if (handle.startsWith('term_')) {
+    try {
+      await runOrcaJson(['terminal', 'switch', '--terminal', handle], 8_000)
+      return { ok: true, method: 'terminal' }
+    } catch {
+      // Fall through to worktree activate.
+    }
+  }
+
+  const selectors: string[] = []
+  const wtId = input.worktreeId?.trim() ?? ''
+  if (wtId) {
+    const formatted =
+      wtId.startsWith('identity:') ||
+      wtId.startsWith('folder:') ||
+      wtId.startsWith('id:') ||
+      wtId.startsWith('path:')
+        ? wtId
+        : wtId.includes('::')
+          ? `id:${wtId}`
+          : wtId
+    selectors.push(formatted)
+  }
+  const projPath = input.projectPath?.trim() ?? ''
+  if (projPath) {
+    const expanded = projPath.startsWith('~/')
+      ? path.join(os.homedir(), projPath.slice(2))
+      : projPath === '~'
+        ? os.homedir()
+        : projPath
+    const pathSel = `path:${path.resolve(expanded)}`
+    if (!selectors.includes(pathSel)) selectors.push(pathSel)
+  }
+
+  let lastErr: Error | null = null
+  for (const selector of selectors) {
+    try {
+      await runOrcaJson(['worktree', 'activate', '--worktree', selector], 10_000)
+      return { ok: true, method: 'worktree' }
+    } catch (err) {
+      lastErr = err instanceof Error ? err : new Error(String(err))
+    }
+  }
+  if (lastErr && /folder/i.test(lastErr.message)) {
+    throw new Error('普通文件夹工作区暂不支持直接跳转，请在 Orca 侧边栏切换查看。')
+  }
+  throw new Error(lastErr?.message || '未找到对应的 Orca 终端或工作区。')
 }

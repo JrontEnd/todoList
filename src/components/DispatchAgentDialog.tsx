@@ -1,6 +1,7 @@
 "use client";
 
 import { useEffect, useState } from "react";
+import type { AgentDispatchRecord } from "@/lib/agentDispatches";
 import type { TaskModel } from "@/lib/derive";
 import { plannerActions } from "@/lib/store";
 import type { Subtask } from "@/lib/types";
@@ -62,7 +63,7 @@ interface Props {
   task: TaskModel;
   subtask?: Subtask;
   onClose: () => void;
-  onDispatched: (summary: string) => void;
+  onDispatched: (summary: string, dispatch?: AgentDispatchRecord) => void;
 }
 
 const PREFS_KEY = "todolist.dispatchPrefs.v1";
@@ -592,6 +593,7 @@ export function DispatchAgentDialog({ task, subtask, onClose, onDispatched }: Pr
             effort?: EffortLevel | null;
             model?: string | null;
             note?: string | null;
+            dispatch?: AgentDispatchRecord;
             error?: string;
           }
         | null;
@@ -621,6 +623,7 @@ export function DispatchAgentDialog({ task, subtask, onClose, onDispatched }: Pr
       const noteTag = payload?.note ? ` ${payload.note}` : "";
       onDispatched(
         `已派发${subject} → ${activeAgentObj.name}${modelTag}${effortTag}（${shortenDisplayPath(payload?.projectPath ?? trimmedPath)}${branchTag}）${noteTag}`,
+        payload?.dispatch,
       );
     } catch (err) {
       setError(err instanceof Error ? err.message : "派发 Agent 失败");

@@ -74,6 +74,19 @@ declare module 'orca' {
         state: PlannerStatePayload
       }
     }
+    /** Focuses a live dispatched agent's terminal or workspace inside Orca. */
+    'planner.focus': {
+      input: {
+        terminalId: string
+        workspaceId?: string
+        projectPath?: string
+        surface?: LaunchSurface
+      }
+      output: {
+        ok: true
+        method: 'terminal' | 'worktree'
+      }
+    }
   }
 
   interface PluginPanelEvents {

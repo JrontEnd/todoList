@@ -64,6 +64,7 @@ export function SubtaskCheck({
   return (
     <button
       type="button"
+      draggable={false}
       role="checkbox"
       aria-checked={done}
       aria-label={`完成「${title}」`}
@@ -84,5 +85,46 @@ export function SubtaskText({ done, children }: { done: boolean; children: React
     <span className={done ? "text-[13px] text-faint line-through" : "text-[13px] text-ink"}>
       {children}
     </span>
+  );
+}
+
+export function GripVerticalIcon({ size = 14 }: { size?: number }) {
+  return (
+    <svg
+      width={size}
+      height={size}
+      viewBox="0 0 16 16"
+      fill="currentColor"
+      aria-hidden="true"
+    >
+      <circle cx="5.75" cy="3.5" r="1.15" />
+      <circle cx="10.25" cy="3.5" r="1.15" />
+      <circle cx="5.75" cy="8" r="1.15" />
+      <circle cx="10.25" cy="8" r="1.15" />
+      <circle cx="5.75" cy="12.5" r="1.15" />
+      <circle cx="10.25" cy="12.5" r="1.15" />
+    </svg>
+  );
+}
+
+export function TrashIcon({ size = 14 }: { size?: number }) {
+  return (
+    <svg
+      width={size}
+      height={size}
+      viewBox="0 0 16 16"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="1.45"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden="true"
+    >
+      <path d="M2.5 4.25h11" />
+      <path d="M6 4.25V3a1 1 0 0 1 1-1h2a1 1 0 0 1 1 1v1.25" />
+      <path d="M4.25 4.25 4.8 12.6a1.25 1.25 0 0 0 1.25 1.15h3.9a1.25 1.25 0 0 0 1.25-1.15l.55-8.35" />
+      <path d="M6.75 7v4" />
+      <path d="M9.25 7v4" />
+    </svg>
   );
 }

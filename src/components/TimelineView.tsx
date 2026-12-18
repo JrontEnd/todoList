@@ -1,9 +1,27 @@
 "use client";
 
-import { useCallback, useEffect, useRef, useState, type KeyboardEvent, type PointerEvent as ReactPointerEvent } from "react";
-import { byStart, type LineModel, type TaskModel } from "@/lib/derive";
+import {
+  useCallback,
+  useEffect,
+  useRef,
+  useState,
+  type DragEvent,
+  type KeyboardEvent,
+  type PointerEvent as ReactPointerEvent,
+} from "react";
+import type { AgentDispatchRecord } from "@/lib/agentDispatches";
+import type { LineModel, TaskModel } from "@/lib/derive";
 import { addDays, diffDays, formatMD, maxISO, minISO, startOfWeek } from "@/lib/dates";
 import { plannerActions } from "@/lib/store";
+import {
+  computeTaskDropInsertIndex,
+  isTaskInteractiveControl,
+  parseTaskDragPayload,
+  resolveTaskDropPlacement,
+  serializeTaskDragPayload,
+  TASK_DRAG_MIME,
+  type TaskDropPlacement,
+} from "@/lib/taskDrag";
 import {
   computeDraggedDates,
   computeTimelineWeeks,
@@ -11,6 +29,8 @@ import {
   pixelDeltaToDays,
   type TimelineDragMode,
 } from "@/lib/timelineDrag";
+import { TaskAgentBadge } from "./AgentStatusBadge";
+import { GripVerticalIcon, TrashIcon } from "./ui";
 
 interface Props {
   lines: LineModel[];
@@ -18,7 +38,10 @@ interface Props {
   today: string;
   selectedId: string | null;
   onSelect: (id: string) => void;
+  onDeleteTask?: (task: TaskModel) => void;
   onEditLineBackground?: (lineId: string) => void;
+  dispatchesByTask?: Map<string, AgentDispatchRecord[]>;
+  nowMs?: number;
 }
 
 interface DragSession {
@@ -64,13 +87,62 @@ export function TimelineView({
   today,
   selectedId,
   onSelect,
+  onDeleteTask,
   onEditLineBackground,
+  dispatchesByTask,
+  nowMs,
 }: Props) {
   const scrollRef = useRef<HTMLDivElement>(null);
   const sessionRef = useRef<DragSession | null>(null);
   const cleanupRef = useRef<(() => void) | null>(null);
   const rafRef = useRef<number | null>(null);
   const [dragPreview, setDragPreview] = useState<DragPreview | null>(null);
+
+  const [draggingRow, setDraggingRow] = useState<{
+    lineId: string;
+    taskId: string;
+  } | null>(null);
+  const [rowDropTarget, setRowDropTarget] = useState<{
+    lineId: string;
+    insertIndex: number;
+  } | null>(null);
+  const draggingRowRef = useRef<{ lineId: string; taskId: string } | null>(null);
+  const rowDropTargetRef = useRef<{
+    lineId: string;
+    insertIndex: number;
+  } | null>(null);
+  const blockRowDragRef = useRef(false);
+  const rowHandleRefs = useRef(new Map<string, HTMLElement>());
+
+  const setActiveRowDropTarget = (
+    next: { lineId: string; insertIndex: number } | null,
+  ) => {
+    const prev = rowDropTargetRef.current;
+    if (
+      prev?.lineId === next?.lineId &&
+      prev?.insertIndex === next?.insertIndex
+    ) {
+      return;
+    }
+    rowDropTargetRef.current = next;
+    setRowDropTarget(next);
+  };
+
+  const clearRowDrag = () => {
+    draggingRowRef.current = null;
+    rowDropTargetRef.current = null;
+    blockRowDragRef.current = false;
+    setDraggingRow(null);
+    setRowDropTarget(null);
+  };
+
+  const moveRowByKeyboard = (taskId: string, placement: TaskDropPlacement) => {
+    plannerActions.reorderTask(taskId, placement);
+    onSelect(taskId);
+    window.requestAnimationFrame(() => {
+      rowHandleRefs.current.get(taskId)?.focus();
+    });
+  };
 
   const computedRangeStart = startOfWeek(minISO([today, ...tasks.map((t) => t.start)]));
   const computedRangeEnd = maxISO([today, ...tasks.map((t) => t.end)]);
@@ -388,10 +460,28 @@ export function TimelineView({
           </div>
 
           {lines.map((line) => {
-            const own = tasks.filter((t) => t.lineId === line.id).sort(byStart);
+            const own = tasks.filter((t) => t.lineId === line.id);
+            const canReorderLine = own.length > 1;
             return (
-              <div key={line.id}>
-                <div className="flex items-center gap-2 border-b border-edge-soft bg-[#F7F8FA] px-3.5 py-2 text-[13px] font-semibold">
+              <div
+                key={line.id}
+                onDragLeave={(e) => {
+                  if (
+                    !e.currentTarget.contains(e.relatedTarget as Node | null) &&
+                    rowDropTargetRef.current?.lineId === line.id
+                  ) {
+                    setActiveRowDropTarget(null);
+                  }
+                }}
+              >
+                <div
+                  onDragOver={() => {
+                    if (draggingRowRef.current) {
+                      setActiveRowDropTarget(null);
+                    }
+                  }}
+                  className="flex items-center gap-2 border-b border-edge-soft bg-[#F7F8FA] px-3.5 py-2 text-[13px] font-semibold"
+                >
                   <span
                     aria-hidden="true"
                     className="size-2.5 flex-none rounded-[3px]"
@@ -421,9 +511,18 @@ export function TimelineView({
                     这条线还没有任务
                   </div>
                 )}
-                {own.map((t) => {
+                {own.map((t, rowIndex) => {
                   const selected = t.id === selectedId;
                   const isDraggingThis = dragPreview?.taskId === t.id;
+                  const isDraggingThisRow =
+                    draggingRow?.lineId === line.id && draggingRow.taskId === t.id;
+                  const showRowIndicatorBefore =
+                    rowDropTarget?.lineId === line.id &&
+                    rowDropTarget.insertIndex === rowIndex;
+                  const showRowIndicatorAfter =
+                    rowDropTarget?.lineId === line.id &&
+                    rowIndex === own.length - 1 &&
+                    rowDropTarget.insertIndex === own.length;
                   const displayStart = isDraggingThis ? dragPreview.draftStart : t.start;
                   const displayEnd = isDraggingThis ? dragPreview.draftEnd : t.end;
                   const bounds = computeVisibleBarBounds(
@@ -451,18 +550,229 @@ export function TimelineView({
                     isDraggingThis && dragPreview.mode === "end";
                   const showHandlesVisible = selected || isDraggingThis;
 
+                  const handleRowDragOver = (e: DragEvent<HTMLDivElement>) => {
+                    const active = draggingRowRef.current;
+                    if (!active) return;
+                    if (active.lineId !== line.id) {
+                      setActiveRowDropTarget(null);
+                      return;
+                    }
+                    e.preventDefault();
+                    e.stopPropagation();
+                    e.dataTransfer.dropEffect = "move";
+                    const fromIndex = own.findIndex(
+                      (item) => item.id === active.taskId,
+                    );
+                    const rect = e.currentTarget.getBoundingClientRect();
+                    const nextInsert = computeTaskDropInsertIndex({
+                      fromIndex,
+                      overIndex: rowIndex,
+                      pointerPos: e.clientY,
+                      rectStart: rect.top,
+                      rectSize: rect.height,
+                    });
+                    setActiveRowDropTarget(
+                      nextInsert === null
+                        ? null
+                        : { lineId: line.id, insertIndex: nextInsert },
+                    );
+                  };
+
+                  const handleRowDrop = (e: DragEvent<HTMLDivElement>) => {
+                    const fromMime = parseTaskDragPayload(
+                      e.dataTransfer.getData(TASK_DRAG_MIME),
+                    );
+                    const active =
+                      draggingRowRef.current ??
+                      (fromMime && own.some((item) => item.id === fromMime.taskId)
+                        ? { lineId: line.id, taskId: fromMime.taskId }
+                        : null);
+                    if (!active || active.lineId !== line.id) {
+                      clearRowDrag();
+                      return;
+                    }
+                    e.preventDefault();
+                    e.stopPropagation();
+                    const fromIndex = own.findIndex(
+                      (item) => item.id === active.taskId,
+                    );
+                    const rect = e.currentTarget.getBoundingClientRect();
+                    const fallbackInsert =
+                      rowDropTargetRef.current?.lineId === line.id
+                        ? rowDropTargetRef.current.insertIndex
+                        : null;
+                    const effectiveInsert =
+                      e.clientX === 0 &&
+                      e.clientY === 0 &&
+                      fallbackInsert !== null
+                        ? fallbackInsert
+                        : computeTaskDropInsertIndex({
+                            fromIndex,
+                            overIndex: rowIndex,
+                            pointerPos: e.clientY,
+                            rectStart: rect.top,
+                            rectSize: rect.height,
+                          });
+                    clearRowDrag();
+                    const placement = resolveTaskDropPlacement(
+                      own,
+                      active.taskId,
+                      effectiveInsert,
+                    );
+                    if (placement) {
+                      plannerActions.reorderTask(active.taskId, placement);
+                      onSelect(active.taskId);
+                    }
+                  };
+
                   return (
                     <div
                       key={t.id}
-                      className={`flex border-b border-edge-soft ${isDraggingThis ? "bg-[#F9FBFF]" : ""}`}
+                      data-timeline-task-id={t.id}
+                      onDragOver={handleRowDragOver}
+                      onDrop={handleRowDrop}
+                      className={`group/row relative flex border-b border-edge-soft transition-opacity ${
+                        isDraggingThis ? "bg-[#F9FBFF]" : ""
+                      } ${isDraggingThisRow ? "bg-[#F7F9FC] opacity-40" : ""}`}
                     >
-                      <button
-                        type="button"
-                        onClick={() => onSelect(t.id)}
-                        className={`w-[220px] flex-none truncate px-3.5 py-2.5 text-left text-[13px] hover:text-accent ${selected ? "font-semibold" : ""}`}
+                      {showRowIndicatorBefore && (
+                        <div
+                          aria-hidden="true"
+                          data-drop-indicator="vertical-before"
+                          className="pointer-events-none absolute -top-[1px] right-0 left-0 z-30 flex items-center"
+                        >
+                          <span className="ml-1 size-1.5 rounded-full bg-accent" />
+                          <span className="h-[2px] flex-1 rounded-full bg-accent" />
+                        </div>
+                      )}
+                      {showRowIndicatorAfter && (
+                        <div
+                          aria-hidden="true"
+                          data-drop-indicator="vertical-after"
+                          className="pointer-events-none absolute right-0 -bottom-[1px] left-0 z-30 flex items-center"
+                        >
+                          <span className="ml-1 size-1.5 rounded-full bg-accent" />
+                          <span className="h-[2px] flex-1 rounded-full bg-accent" />
+                        </div>
+                      )}
+                      <div
+                        draggable={canReorderLine}
+                        onMouseDown={(e) => {
+                          blockRowDragRef.current = isTaskInteractiveControl(
+                            e.target,
+                          );
+                        }}
+                        onMouseUp={() => {
+                          blockRowDragRef.current = false;
+                        }}
+                        onDragStart={(e) => {
+                          if (
+                            !canReorderLine ||
+                            blockRowDragRef.current ||
+                            sessionRef.current !== null
+                          ) {
+                            e.preventDefault();
+                            return;
+                          }
+                          e.dataTransfer.effectAllowed = "move";
+                          e.dataTransfer.setData(
+                            TASK_DRAG_MIME,
+                            serializeTaskDragPayload({ taskId: t.id }),
+                          );
+                          e.dataTransfer.setData("text/plain", t.id);
+                          const active = { lineId: line.id, taskId: t.id };
+                          draggingRowRef.current = active;
+                          rowDropTargetRef.current = null;
+                          setDraggingRow(active);
+                          setRowDropTarget(null);
+                        }}
+                        onDragEnd={clearRowDrag}
+                        className={`flex w-[220px] flex-none items-center gap-1 pr-1.5 ${
+                          canReorderLine
+                            ? "cursor-grab select-none pl-1.5 active:cursor-grabbing"
+                            : "pl-3.5"
+                        }`}
                       >
-                        {t.title}
-                      </button>
+                        {canReorderLine && (
+                          <span
+                            ref={(el) => {
+                              if (el) rowHandleRefs.current.set(t.id, el);
+                              else rowHandleRefs.current.delete(t.id);
+                            }}
+                            role="button"
+                            tabIndex={0}
+                            data-drag-handle="true"
+                            aria-label={`拖动调整主任务「${t.title}」在工作线中的顺序，或按上下方向键移动`}
+                            title="拖动调整排序（聚焦后也可用 ↑ / ↓ 键移动）"
+                            onKeyDown={(e) => {
+                              if (e.key === "ArrowUp" && rowIndex > 0) {
+                                e.preventDefault();
+                                moveRowByKeyboard(t.id, {
+                                  beforeTaskId: own[rowIndex - 1].id,
+                                });
+                              } else if (
+                                e.key === "ArrowDown" &&
+                                rowIndex < own.length - 1
+                              ) {
+                                e.preventDefault();
+                                moveRowByKeyboard(t.id, {
+                                  afterTaskId: own[rowIndex + 1].id,
+                                });
+                              }
+                            }}
+                            className="inline-flex h-6 w-4 flex-none cursor-grab items-center justify-center rounded text-faint opacity-45 transition-all group-hover/row:opacity-100 hover:bg-edge-soft hover:text-ink-2 focus-visible:opacity-100 focus-visible:outline-2 focus-visible:outline-accent active:cursor-grabbing"
+                          >
+                            <GripVerticalIcon size={13} />
+                          </span>
+                        )}
+                        <div
+                          role="button"
+                          tabIndex={0}
+                          data-drag-handle="true"
+                          onClick={() => onSelect(t.id)}
+                          onKeyDown={(e) => {
+                            if (e.target !== e.currentTarget) return;
+                            if (e.key === "Enter" || e.key === " ") {
+                              e.preventDefault();
+                              onSelect(t.id);
+                            }
+                          }}
+                          className={`flex min-w-0 flex-1 items-center gap-1.5 py-2.5 text-left text-[13px] hover:text-accent focus-visible:outline-2 focus-visible:outline-accent ${
+                            canReorderLine ? "cursor-grab active:cursor-grabbing" : "cursor-pointer"
+                          } ${selected ? "font-semibold" : ""}`}
+                        >
+                          <span className="min-w-0 flex-1 truncate">{t.title}</span>
+                          <TaskAgentBadge
+                            dispatches={dispatchesByTask?.get(t.id) ?? []}
+                            variant="compact"
+                            nowMs={nowMs}
+                          />
+                        </div>
+                        {onDeleteTask && (
+                          <button
+                            type="button"
+                            draggable={false}
+                            aria-label={`删除主任务「${t.title}」`}
+                            title="删除主任务"
+                            onMouseDown={(e) => e.stopPropagation()}
+                            onDragStart={(e) => {
+                              e.preventDefault();
+                              e.stopPropagation();
+                            }}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              onDeleteTask(t);
+                            }}
+                            className={`inline-flex size-6 flex-none items-center justify-center rounded-md text-faint transition-all hover:bg-[#FDECEC] hover:text-[#B42318] focus-visible:opacity-100 ${
+                              selected
+                                ? "opacity-65 group-hover/row:opacity-100"
+                                : "opacity-0 group-hover/row:opacity-100 group-focus-within/row:opacity-100"
+                            }`}
+                          >
+                            <TrashIcon size={13} />
+                          </button>
+                        )}
+                      </div>
                       <div
                         data-timeline-track
                         className="relative min-h-11 flex-1"
@@ -629,7 +939,7 @@ export function TimelineView({
       </div>
       {tasks.length > 0 && (
         <div className="flex flex-wrap items-center justify-between gap-2 border-t border-edge-soft px-3.5 py-2 text-xs text-muted">
-          <span>拖动任务条两端可调整开始与截止日期，拖动中间可整体平移</span>
+          <span>拖动左侧任务可调整工作线内排序；拖动任务条两端可调整起止日期，拖动中间可整体平移</span>
           <span>拖拽中按 Esc 可取消</span>
         </div>
       )}

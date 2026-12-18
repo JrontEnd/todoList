@@ -282,3 +282,130 @@ test('switches branch mode to existing worktree and omits newBranch', async () =
   assert.deepEqual(view.errors, [])
   assert.deepEqual(view.refusals, [])
 })
+
+test('renders live agent status details (branch, statusMessage, blocked priority) and focuses agent on click', async () => {
+  const state = makeState()
+  state.dispatches = [
+    {
+      terminalId: 'term_done_1',
+      taskId: 't1',
+      taskTitle: '接入 Orca 插件',
+      subId: 's1',
+      subtaskTitle: '写单元测试',
+      workspaceId: 'ws-1',
+      workspaceName: 'hawksbill',
+      branch: 'main',
+      agent: 'codex',
+      agentState: 'done',
+      launchedAt: 100,
+      updatedAt: 200
+    },
+    {
+      terminalId: 'term_live_2',
+      taskId: 't1',
+      taskTitle: '接入 Orca 插件',
+      subId: 's1',
+      subtaskTitle: '写单元测试',
+      workspaceId: 'ws-1',
+      workspaceName: 'feat-agent-connect',
+      branch: 'feat/agent-connect',
+      agent: 'antigravity',
+      effort: 'xhigh',
+      agentState: 'blocked',
+      statusMessage: '等待确认是否修改路由',
+      isLive: true,
+      launchedAt: 300,
+      updatedAt: 400
+    }
+  ]
+
+  const focused: Array<{ terminalId: string; workspaceId?: string }> = []
+  const host = mockHost({
+    requests: {
+      'planner.get': () => state,
+      'planner.workspaces': () => ({
+        focusedWorkspaceId: 'ws-1',
+        projects: [],
+        workspaces: [],
+        agents: [],
+        modelCatalog: {},
+        defaultAgent: 'antigravity',
+        webAppUrl: 'http://localhost:3000',
+        prefs: {}
+      }),
+      'planner.focus': (input) => {
+        focused.push({ terminalId: input.terminalId, workspaceId: input.workspaceId })
+        return { ok: true as const, method: 'terminal' as const }
+      }
+    }
+  })
+
+  view = await mount(panel, { host })
+  // Collapsed task highlights blocked subtask agent.
+  assert.ok(view.find({ text: /子任务 Agent 等待确认/ }))
+  // Expand subtasks to see detailed badge, statusMessage, and focus action.
+  await view.press({ role: 'button', text: /子任务/ })
+  assert.ok(view.find({ text: /antigravity·xhigh 等待确认/ }))
+  assert.ok(view.find({ text: /等待确认是否修改路由/ }))
+  await view.press({ role: 'button', text: '查看' })
+  assert.equal(focused.length, 1)
+  assert.equal(focused[0].terminalId, 'term_live_2')
+  assert.deepEqual(view.errors, [])
+  assert.deepEqual(view.refusals, [])
+})
+
+test('supports deleting both subtasks and main tasks with inline confirmation', async () => {
+  let state = makeState()
+  const mutations: PlannerOperation[] = []
+
+  const host = mockHost({
+    requests: {
+      'planner.get': () => state,
+      'planner.workspaces': () => ({
+        focusedWorkspaceId: 'ws-1',
+        projects: [],
+        workspaces: [],
+        agents: [],
+        modelCatalog: {},
+        defaultAgent: 'antigravity',
+        webAppUrl: 'http://localhost:3000',
+        prefs: {}
+      }),
+      'planner.mutate': ({ op }: { op: PlannerOperation }) => {
+        mutations.push(op)
+        const applied = applyPlannerOperation(state.data, op)
+        state = { ...state, data: applied.next, revision: state.revision + 1 }
+        return state
+      }
+    }
+  })
+
+  view = await mount(panel, { host })
+
+  // 1. Delete subtask with cancel then confirm.
+  await view.press({ role: 'button', text: /子任务/ })
+  await view.press({ type: 'IconButton', label: '删除子任务「写单元测试」' })
+  assert.ok(view.find({ text: /确认删除子任务「写单元测试」/ }))
+  await view.press({ role: 'button', text: '取消' })
+  assert.equal(mutations.length, 0)
+
+  await view.press({ type: 'IconButton', label: '删除子任务「写单元测试」' })
+  await view.press({ role: 'button', text: '确认删除' })
+  assert.equal(mutations.length, 1)
+  assert.deepEqual(mutations[0], { op: 'removeSubtask', taskId: 't1', subId: 's1' })
+  assert.ok(view.find({ text: /已删除子任务「写单元测试」/ }))
+  assert.equal(state.data.tasks[0].subtasks.length, 0)
+
+  // Collapse task card and delete main task directly without needing to expand.
+  await view.press({ role: 'button', text: /拆分子任务/ })
+  await view.press({ type: 'IconButton', label: '删除主任务「接入 Orca 插件」' })
+  assert.ok(view.find({ text: /确认删除主任务「接入 Orca 插件」/ }))
+  await view.press({ role: 'button', text: '确认删除' })
+
+  assert.equal(mutations.length, 2)
+  assert.deepEqual(mutations[1], { op: 'removeTask', taskId: 't1' })
+  assert.equal(state.data.tasks.length, 0)
+  assert.ok(view.find({ text: /已删除主任务「接入 Orca 插件」/ }))
+  assert.deepEqual(view.errors, [])
+  assert.deepEqual(view.refusals, [])
+})

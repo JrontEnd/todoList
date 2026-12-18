@@ -19,7 +19,7 @@
   - 若检测到主文件损坏，不会以空数据覆盖，而是先隔离至 `corrupted/` 并自动从最近有效备份恢复。
 - **Orca 集成插件**（`orca-plugin/`）：`trusted-worker` + 原生 `components` 侧边栏面板，支持侧边栏增删改查任务与子任务、状态栏待办计数、一键派发任务给 Orca Agent、Agent 完成/等待确认提醒，以及一键创建永久快照。
 
-## 本地运行
+## 本地与局域网运行
 
 需要 Node.js 20 或更新版本。
 
@@ -28,13 +28,20 @@ npm install
 npm run dev
 ```
 
-然后打开 http://localhost:3000 。
+默认监听 `0.0.0.0:3000`，本机可访问 http://localhost:3000 ，同局域网设备可通过 `http://<本机局域网IP>:3000` 访问（开发模式已自动放行常见私有网段 `10.x`、`172.16-31.x`、`192.168.x`、`*.local` 及本机网卡地址的 `allowedDevOrigins`，如需额外域名可通过环境变量 `ALLOWED_DEV_ORIGINS=host1,host2` 补充）。
+
+如需改端口或仅限本机访问，可覆盖默认参数：
+
+```bash
+npm run dev -- -p 4000          # 指定端口（也可设置 PORT=4000）
+npm run dev -- -H 127.0.0.1     # 仅监听本机回环地址
+```
 
 其他命令：
 
 ```bash
 npm run build   # 生产构建
-npm start       # 运行构建产物
+npm start       # 运行构建产物（默认同样监听 0.0.0.0:3000）
 npm run lint    # 代码检查
 ```
 

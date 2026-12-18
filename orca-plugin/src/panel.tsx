@@ -35,6 +35,7 @@ import {
   buildModel,
   EFFORT_LABEL,
   formatMD,
+  sortDispatches,
   STATUS_LABEL,
   todayIsoDate,
   type AgentOption,
@@ -127,6 +128,7 @@ const newTaskOwner = atom<string>('newTaskOwner', '我')
 const expandedTaskIds = atom<string[]>([])
 const subtaskDrafts = atom<Record<string, string>>({})
 const confirmDeleteTaskId = atom<string | null>(null)
+const confirmDeleteSubtaskKey = atom<string | null>(null)
 
 function syncDefaultLine(state: PlannerStatePayload) {
   const lines = state.data.lines
@@ -345,6 +347,8 @@ function openDispatchDialog(task: TaskModel, subtask?: Subtask): void {
     linePref?.effort ?? prefs.effort
   )
 
+  set(confirmDeleteTaskId, null)
+  set(confirmDeleteSubtaskKey, null)
   set(dispatchTarget, {
     taskId: task.id,
     lineId: task.lineId,
@@ -501,7 +505,7 @@ function statusTone(status: Status): 'neutral' | 'accent' | 'success' {
 
 function dispatchBadgeInfo(record: DispatchRecord): {
   label: string
-  tone: 'neutral' | 'accent' | 'success' | 'warning'
+  tone: 'neutral' | 'accent' | 'success' | 'warning' | 'danger'
 } {
   const suffix = record.effort ? `·${record.effort}` : ''
   switch (record.agentState) {
@@ -512,7 +516,28 @@ function dispatchBadgeInfo(record: DispatchRecord): {
     case 'waiting':
       return { label: `${record.agent}${suffix} 空闲`, tone: 'neutral' }
     case 'done':
+      if (record.outcome === 'failure') {
+        return { label: `${record.agent}${suffix} 执行失败`, tone: 'danger' }
+      }
+      if (record.outcome === 'interruption' || record.outcome === 'cancellation') {
+        return { label: `${record.agent}${suffix} 已中断`, tone: 'neutral' }
+      }
       return { label: `${record.agent}${suffix} 已结束`, tone: 'success' }
+    case 'closed':
+      return { label: `${record.agent}${suffix} 已关闭`, tone: 'neutral' }
+  }
+}
+
+async function handleFocusDispatch(record: DispatchRecord): Promise<void> {
+  try {
+    await plugin.request('planner.focus', {
+      terminalId: record.terminalId,
+      workspaceId: record.workspaceId,
+      ...(record.projectPath ? { projectPath: record.projectPath } : {}),
+      ...(record.surface ? { surface: record.surface } : {})
+    })
+  } catch (err) {
+    set(errorMessage, err instanceof Error ? err.message : '跳转到关联 Agent 失败')
   }
 }
 
@@ -872,6 +897,7 @@ export default function Panel() {
   const openTaskIds = new Set(read(expandedTaskIds))
   const drafts = read(subtaskDrafts)
   const deleteConfirmId = read(confirmDeleteTaskId)
+  const deleteSubtaskConfirmKey = read(confirmDeleteSubtaskKey)
 
   if (isLoading && !state) {
     return (
@@ -890,10 +916,14 @@ export default function Panel() {
   const todoCount = tasks.filter((t) => t.status === 'todo').length
   const doneCount = tasks.filter((t) => t.status === 'done').length
 
+  const taskById = new Map(tasks.map((t) => [t.id, t]))
   const latestDispatchByTask = new Map<string, DispatchRecord>()
   const latestDispatchBySubtask = new Map<string, DispatchRecord>()
-  for (const rec of state?.dispatches ?? []) {
+  for (const rec of sortDispatches(state?.dispatches ?? [])) {
+    const matchedTask = taskById.get(rec.taskId)
+    if (!matchedTask) continue
     if (rec.subId) {
+      if (!matchedTask.subtasks.some((s) => s.id === rec.subId)) continue
       const key = `${rec.taskId}:${rec.subId}`
       if (!latestDispatchBySubtask.has(key)) {
         latestDispatchBySubtask.set(key, rec)
@@ -1178,6 +1208,17 @@ export default function Panel() {
                   {dispatchBadge && (
                     <Badge tone={dispatchBadge.tone}>{dispatchBadge.label}</Badge>
                   )}
+                  {latestDispatch && latestDispatch.isLive !== false && latestDispatch.agentState !== 'closed' && (
+                    <Button
+                      size="xs"
+                      variant="ghost"
+                      icon="open-external"
+                      tooltip={`跳转到 ${latestDispatch.workspaceName}${latestDispatch.branch ? ` (${latestDispatch.branch})` : ''}`}
+                      onPress={() => void handleFocusDispatch(latestDispatch)}
+                    >
+                      查看
+                    </Button>
+                  )}
                   {!expanded && activeSubs.length > 0 && (
                     <Badge tone={hasBlockedSub ? 'warning' : 'accent'}>
                       {hasBlockedSub
@@ -1186,6 +1227,20 @@ export default function Panel() {
                     </Badge>
                   )}
                 </Row>
+
+                {latestDispatch && (latestDispatch.statusMessage || latestDispatch.branch) && (
+                  <Text size="xs" muted>
+                    {[
+                      latestDispatch.branch ? `分支 ${latestDispatch.branch}` : '',
+                      latestDispatch.toolName && latestDispatch.agentState === 'working'
+                        ? `正在 ${latestDispatch.toolName}`
+                        : '',
+                      latestDispatch.statusMessage ?? ''
+                    ]
+                      .filter(Boolean)
+                      .join(' · ')}
+                  </Text>
+                )}
 
                 {task.total > 0 && (
                   <Progress
@@ -1274,6 +1329,7 @@ export default function Panel() {
                     icon={expanded ? 'collapse' : 'expand'}
                     onPress={() => {
                       set(confirmDeleteTaskId, null)
+                      set(confirmDeleteSubtaskKey, null)
                       update(expandedTaskIds, (prev) =>
                         prev.includes(task.id)
                           ? prev.filter((id) => id !== task.id)
@@ -1295,7 +1351,70 @@ export default function Panel() {
                   >
                     派发 Agent
                   </Button>
+
+                  <IconButton
+                    icon="delete"
+                    label={`删除主任务「${task.title}」`}
+                    tooltip="删除主任务"
+                    size="xs"
+                    variant="ghost"
+                    tone="danger"
+                    disabled={isBusy || !!state?.corruptedError}
+                    onPress={() => {
+                      set(confirmDeleteSubtaskKey, null)
+                      set(
+                        confirmDeleteTaskId,
+                        deleteConfirmId === task.id ? null : task.id
+                      )
+                    }}
+                  />
                 </Row>
+
+                {deleteConfirmId === task.id && (
+                  <Box
+                    border
+                    radius="sm"
+                    padding="xs"
+                    background="muted"
+                    direction="column"
+                    gap="xs"
+                  >
+                    <Text size="xs" tone="danger">
+                      {task.subtasks.length > 0
+                        ? `确认删除主任务「${task.title}」及其 ${task.subtasks.length} 个子任务？`
+                        : `确认删除主任务「${task.title}」？`}
+                    </Text>
+                    <Row justify="end" gap="xs">
+                      <Button
+                        size="xs"
+                        variant="ghost"
+                        onPress={() => set(confirmDeleteTaskId, null)}
+                      >
+                        取消
+                      </Button>
+                      <Button
+                        size="xs"
+                        variant="solid"
+                        tone="danger"
+                        icon="delete"
+                        disabled={isBusy}
+                        onPress={() => {
+                          set(confirmDeleteTaskId, null)
+                          set(confirmDeleteSubtaskKey, null)
+                          update(expandedTaskIds, (prev) =>
+                            prev.filter((id) => id !== task.id)
+                          )
+                          void runMutation(
+                            { op: 'removeTask', taskId: task.id },
+                            `已删除主任务「${task.title}」（删前版本已自动备份）`
+                          )
+                        }}
+                      >
+                        确认删除
+                      </Button>
+                    </Row>
+                  </Box>
+                )}
 
                 {expanded && (
                   <Stack gap="xs">
@@ -1303,9 +1422,10 @@ export default function Panel() {
                     {task.subtasks.length > 0 ? (
                       <Stack gap="xs">
                         {task.subtasks.map((sub) => {
-                          const subDispatch = latestDispatchBySubtask.get(
-                            `${task.id}:${sub.id}`
-                          )
+                          const subKey = `${task.id}:${sub.id}`
+                          const confirmingSubDelete =
+                            deleteSubtaskConfirmKey === subKey
+                          const subDispatch = latestDispatchBySubtask.get(subKey)
                           const subBadge = subDispatch
                             ? dispatchBadgeInfo(subDispatch)
                             : null
@@ -1335,6 +1455,19 @@ export default function Panel() {
                                   {subBadge && (
                                     <Badge tone={subBadge.tone}>{subBadge.label}</Badge>
                                   )}
+                                  {subDispatch &&
+                                    subDispatch.isLive !== false &&
+                                    subDispatch.agentState !== 'closed' && (
+                                      <Button
+                                        size="xs"
+                                        variant="ghost"
+                                        icon="open-external"
+                                        tooltip={`跳转到 ${subDispatch.workspaceName}${subDispatch.branch ? ` (${subDispatch.branch})` : ''}`}
+                                        onPress={() => void handleFocusDispatch(subDispatch)}
+                                      >
+                                        查看
+                                      </Button>
+                                    )}
                                   <Button
                                     size="xs"
                                     variant="outline"
@@ -1346,8 +1479,75 @@ export default function Panel() {
                                   >
                                     派发
                                   </Button>
+                                  <IconButton
+                                    icon="delete"
+                                    label={`删除子任务「${sub.title}」`}
+                                    tooltip={`删除子任务「${sub.title}」`}
+                                    size="xs"
+                                    variant="ghost"
+                                    tone="danger"
+                                    disabled={isBusy || !!state?.corruptedError}
+                                    onPress={() => {
+                                      set(confirmDeleteTaskId, null)
+                                      set(
+                                        confirmDeleteSubtaskKey,
+                                        confirmingSubDelete ? null : subKey
+                                      )
+                                    }}
+                                  />
                                 </Row>
                               </Row>
+                              {confirmingSubDelete && (
+                                <Row justify="between" align="center" gap="xs" wrap>
+                                  <Text size="xs" tone="danger">
+                                    {`确认删除子任务「${sub.title}」？`}
+                                  </Text>
+                                  <Row gap="xs" align="center">
+                                    <Button
+                                      size="xs"
+                                      variant="ghost"
+                                      onPress={() => set(confirmDeleteSubtaskKey, null)}
+                                    >
+                                      取消
+                                    </Button>
+                                    <Button
+                                      size="xs"
+                                      variant="solid"
+                                      tone="danger"
+                                      icon="delete"
+                                      disabled={isBusy}
+                                      onPress={() => {
+                                        set(confirmDeleteSubtaskKey, null)
+                                        void runMutation(
+                                          {
+                                            op: 'removeSubtask',
+                                            taskId: task.id,
+                                            subId: sub.id
+                                          },
+                                          `已删除子任务「${sub.title}」（删前版本已自动备份）`
+                                        )
+                                      }}
+                                    >
+                                      确认删除
+                                    </Button>
+                                  </Row>
+                                </Row>
+                              )}
+                              {subDispatch &&
+                                (subDispatch.statusMessage || subDispatch.branch) && (
+                                  <Text size="xs" muted>
+                                    {[
+                                      subDispatch.branch ? `分支 ${subDispatch.branch}` : '',
+                                      subDispatch.toolName &&
+                                      subDispatch.agentState === 'working'
+                                        ? `正在 ${subDispatch.toolName}`
+                                        : '',
+                                      subDispatch.statusMessage ?? ''
+                                    ]
+                                      .filter(Boolean)
+                                      .join(' · ')}
+                                  </Text>
+                                )}
                             </Box>
                           )
                         })}
@@ -1379,49 +1579,6 @@ export default function Panel() {
                       >
                         拆分
                       </Button>
-                    </Row>
-
-                    <Row justify="end" gap="xs">
-                      {deleteConfirmId === task.id ? (
-                        <>
-                          <Button
-                            size="xs"
-                            variant="solid"
-                            tone="danger"
-                            icon="delete"
-                            disabled={isBusy}
-                            onPress={() => {
-                              set(confirmDeleteTaskId, null)
-                              update(expandedTaskIds, (prev) =>
-                                prev.filter((id) => id !== task.id)
-                              )
-                              void runMutation(
-                                { op: 'removeTask', taskId: task.id },
-                                `已删除任务「${task.title}」（删前版本已自动备份）`
-                              )
-                            }}
-                          >
-                            确认删除
-                          </Button>
-                          <Button
-                            size="xs"
-                            variant="ghost"
-                            onPress={() => set(confirmDeleteTaskId, null)}
-                          >
-                            取消
-                          </Button>
-                        </>
-                      ) : (
-                        <Button
-                          size="xs"
-                          variant="ghost"
-                          tone="danger"
-                          icon="delete"
-                          onPress={() => set(confirmDeleteTaskId, task.id)}
-                        >
-                          删除任务
-                        </Button>
-                      )}
                     </Row>
                   </Stack>
                 )}

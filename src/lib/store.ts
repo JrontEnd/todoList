@@ -7,6 +7,7 @@ import {
   type NewTaskInput,
   type PlannerOperation,
 } from "./plannerOps";
+import type { TaskDropPlacement } from "./taskDrag";
 import type { PlannerData, Status } from "./types";
 
 export type { NewTaskInput };
@@ -371,12 +372,37 @@ export const plannerActions = {
     dispatchOperation({ op: "removeSubtask", taskId, subId });
   },
 
+  reorderSubtask(taskId: string, subId: string, toIndex: number) {
+    dispatchOperation({ op: "reorderSubtask", taskId, subId, toIndex });
+  },
+
   setManualStatus(taskId: string, status: Status) {
     dispatchOperation({ op: "setManualStatus", taskId, status });
   },
 
-  moveTask(taskId: string, lineId: string, status: Status) {
-    dispatchOperation({ op: "moveTask", taskId, lineId, status });
+  moveTask(
+    taskId: string,
+    lineId: string,
+    status: Status,
+    placement?: TaskDropPlacement | null,
+  ) {
+    dispatchOperation({
+      op: "moveTask",
+      taskId,
+      lineId,
+      status,
+      ...(placement?.beforeTaskId ? { beforeTaskId: placement.beforeTaskId } : {}),
+      ...(placement?.afterTaskId ? { afterTaskId: placement.afterTaskId } : {}),
+    });
+  },
+
+  reorderTask(taskId: string, placement: TaskDropPlacement) {
+    dispatchOperation({
+      op: "reorderTask",
+      taskId,
+      ...(placement.beforeTaskId ? { beforeTaskId: placement.beforeTaskId } : {}),
+      ...(placement.afterTaskId ? { afterTaskId: placement.afterTaskId } : {}),
+    });
   },
 
   setTaskDates(taskId: string, start: string, end: string) {

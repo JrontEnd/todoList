@@ -29,12 +29,26 @@ export type PlannerOperation =
       end: string;
     }
   | { op: "removeTask"; taskId: string }
-  | { op: "moveTask"; taskId: string; lineId: string; status: Status }
+  | {
+      op: "moveTask";
+      taskId: string;
+      lineId: string;
+      status: Status;
+      beforeTaskId?: string;
+      afterTaskId?: string;
+    }
+  | {
+      op: "reorderTask";
+      taskId: string;
+      beforeTaskId?: string;
+      afterTaskId?: string;
+    }
   | { op: "setTaskDates"; taskId: string; start: string; end: string }
   | { op: "setManualStatus"; taskId: string; status: Status }
   | { op: "toggleSubtask"; taskId: string; subId: string }
   | { op: "addSubtask"; id?: string; taskId: string; title: string }
   | { op: "removeSubtask"; taskId: string; subId: string }
+  | { op: "reorderSubtask"; taskId: string; subId: string; toIndex: number }
   | { op: "importMerge"; data: PlannerData }
   | { op: "clearAll" };
 
@@ -207,7 +221,16 @@ export function isValidPlannerOperation(value: unknown): value is PlannerOperati
       return (
         isNonEmptyString(v.taskId) &&
         isNonEmptyString(v.lineId) &&
-        isStatus(v.status)
+        isStatus(v.status) &&
+        (v.beforeTaskId === undefined || isNonEmptyString(v.beforeTaskId)) &&
+        (v.afterTaskId === undefined || isNonEmptyString(v.afterTaskId)) &&
+        !(v.beforeTaskId !== undefined && v.afterTaskId !== undefined)
+      );
+    case "reorderTask":
+      return (
+        isNonEmptyString(v.taskId) &&
+        ((isNonEmptyString(v.beforeTaskId) && v.afterTaskId === undefined) ||
+          (isNonEmptyString(v.afterTaskId) && v.beforeTaskId === undefined))
       );
     case "setTaskDates":
       return (
@@ -227,6 +250,14 @@ export function isValidPlannerOperation(value: unknown): value is PlannerOperati
         isNonEmptyString(v.taskId) &&
         typeof v.title === "string"
       );
+    case "reorderSubtask":
+      return (
+        isNonEmptyString(v.taskId) &&
+        isNonEmptyString(v.subId) &&
+        typeof v.toIndex === "number" &&
+        Number.isInteger(v.toIndex) &&
+        v.toIndex >= 0
+      );
     case "importMerge":
       return validatePlannerData(v.data).ok;
     case "clearAll":
@@ -242,6 +273,37 @@ function statusFromSubtasks(subtasks: Subtask[], fallback: Status): Status {
   if (doneCount === subtasks.length) return "done";
   if (doneCount > 0) return "doing";
   return "todo";
+}
+
+function repositionTaskInArray(
+  tasks: Task[],
+  taskId: string,
+  placement: { beforeTaskId?: string; afterTaskId?: string },
+): { tasks: Task[]; moved: boolean } {
+  const { beforeTaskId, afterTaskId } = placement;
+  if ((!beforeTaskId && !afterTaskId) || (beforeTaskId && afterTaskId)) {
+    return { tasks, moved: false };
+  }
+  const fromIndex = tasks.findIndex((t) => t.id === taskId);
+  if (fromIndex === -1) {
+    return { tasks, moved: false };
+  }
+  const anchorId = beforeTaskId ?? afterTaskId;
+  if (!anchorId || anchorId === taskId) {
+    return { tasks, moved: false };
+  }
+  const withoutMoved = tasks.filter((t) => t.id !== taskId);
+  const anchorIndex = withoutMoved.findIndex((t) => t.id === anchorId);
+  if (anchorIndex === -1) {
+    return { tasks, moved: false };
+  }
+  const insertAt = beforeTaskId ? anchorIndex : anchorIndex + 1;
+  if (insertAt === fromIndex) {
+    return { tasks, moved: false };
+  }
+  const next = [...withoutMoved];
+  next.splice(insertAt, 0, tasks[fromIndex]);
+  return { tasks: next, moved: true };
 }
 
 export function applyPlannerOperation(
@@ -342,13 +404,11 @@ export function applyPlannerOperation(
         return { next: data, changed: false };
       }
       const currentStatus = taskProgress(target).status;
-      if (target.lineId === operation.lineId && currentStatus === operation.status) {
-        return { next: data, changed: false };
-      }
-      return {
-        next: {
-          ...data,
-          tasks: data.tasks.map((t) => {
+      const metaChanged =
+        target.lineId !== operation.lineId || currentStatus !== operation.status;
+
+      const updatedTasks = metaChanged
+        ? data.tasks.map((t) => {
             if (t.id !== operation.taskId) return t;
             if (currentStatus === operation.status) {
               return { ...t, lineId: operation.lineId };
@@ -365,8 +425,33 @@ export function applyPlannerOperation(
               subtasks,
               manualStatus: operation.status,
             };
-          }),
-        },
+          })
+        : data.tasks;
+
+      const repositioned = repositionTaskInArray(updatedTasks, operation.taskId, {
+        beforeTaskId: operation.beforeTaskId,
+        afterTaskId: operation.afterTaskId,
+      });
+
+      if (!metaChanged && !repositioned.moved) {
+        return { next: data, changed: false };
+      }
+      return {
+        next: { ...data, tasks: repositioned.tasks },
+        changed: true,
+      };
+    }
+
+    case "reorderTask": {
+      const repositioned = repositionTaskInArray(data.tasks, operation.taskId, {
+        beforeTaskId: operation.beforeTaskId,
+        afterTaskId: operation.afterTaskId,
+      });
+      if (!repositioned.moved) {
+        return { next: data, changed: false };
+      }
+      return {
+        next: { ...data, tasks: repositioned.tasks },
         changed: true,
       };
     }
@@ -456,6 +541,30 @@ export function applyPlannerOperation(
           subtasks,
           manualStatus: statusFromSubtasks(subtasks, t.manualStatus),
         };
+      });
+      return { next: changed ? { ...data, tasks } : data, changed };
+    }
+
+    case "reorderSubtask": {
+      if (!Number.isInteger(operation.toIndex) || operation.toIndex < 0) {
+        return { next: data, changed: false };
+      }
+      let changed = false;
+      const tasks = data.tasks.map((t) => {
+        if (t.id !== operation.taskId) return t;
+        if (t.subtasks.length < 2) return t;
+        const fromIndex = t.subtasks.findIndex((s) => s.id === operation.subId);
+        if (fromIndex === -1) return t;
+        const toIndex = Math.max(
+          0,
+          Math.min(t.subtasks.length - 1, operation.toIndex),
+        );
+        if (fromIndex === toIndex) return t;
+        changed = true;
+        const subtasks = [...t.subtasks];
+        const [moved] = subtasks.splice(fromIndex, 1);
+        subtasks.splice(toIndex, 0, moved);
+        return { ...t, subtasks };
       });
       return { next: changed ? { ...data, tasks } : data, changed };
     }

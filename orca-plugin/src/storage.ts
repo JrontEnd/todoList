@@ -5,7 +5,10 @@ import path from 'node:path'
 import {
   applyPlannerOperation,
   createEmptyPlannerData,
+  stripSessionPrefix,
   validatePlannerData,
+  type AgentLiveState,
+  type DispatchRecord,
   type PlannerData,
   type PlannerEnvelope,
   type PlannerOperation
@@ -571,5 +574,306 @@ export async function createManualSnapshot(
       revision: current.envelope.revision,
       ...counts
     }
+  })
+}
+
+const MAX_SHARED_DISPATCHES = 100
+
+interface SharedDispatchesEnvelope {
+  schemaVersion: 1
+  revision: number
+  updatedAt: string
+  dispatches: Array<Record<string, unknown>>
+  dismissedKeys: string[]
+}
+
+function sharedDispatchPaths(filePath: string) {
+  const resolved = path.resolve(expandHome(filePath))
+  const dir = path.dirname(resolved)
+  return {
+    dir,
+    mainPath: path.join(dir, 'agent-dispatches.json'),
+    lastGoodPath: path.join(dir, 'agent-dispatches.last-good.json'),
+    lockPath: path.join(dir, '.agent-dispatches.lock')
+  }
+}
+
+function normalizeSharedAgentState(raw: unknown): AgentLiveState {
+  const val = typeof raw === 'string' ? raw.trim().toLowerCase() : ''
+  switch (val) {
+    case 'working':
+    case 'running':
+      return 'working'
+    case 'blocked':
+    case 'permission':
+      return 'blocked'
+    case 'waiting':
+    case 'idle':
+      return 'waiting'
+    case 'done':
+    case 'completed':
+      return 'done'
+    case 'closed':
+    case 'exited':
+    case 'offline':
+      return 'closed'
+    default:
+      return 'waiting'
+  }
+}
+
+function parseSharedDispatchRecord(raw: unknown): DispatchRecord | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null
+  const r = raw as Record<string, unknown>
+  const terminalId =
+    (typeof r.handle === 'string' && r.handle.trim()) ||
+    (typeof r.terminalId === 'string' && r.terminalId.trim()) ||
+    ''
+  const taskId = typeof r.taskId === 'string' ? r.taskId.trim() : ''
+  const taskTitle = typeof r.taskTitle === 'string' ? r.taskTitle : ''
+  const agent = typeof r.agent === 'string' ? r.agent.trim() : ''
+  if (!terminalId || !taskId || !agent) return null
+
+  const orcaSessionId = stripSessionPrefix(
+    typeof r.orcaSessionId === 'string'
+      ? r.orcaSessionId
+      : terminalId.startsWith('orca_session_id:')
+        ? terminalId
+        : undefined
+  )
+  const workspaceId =
+    (typeof r.worktreeId === 'string' && r.worktreeId.trim()) ||
+    (typeof r.workspaceId === 'string' && r.workspaceId.trim()) ||
+    (typeof r.projectPath === 'string' && r.projectPath.trim()) ||
+    terminalId
+  const workspaceName =
+    (typeof r.workspaceName === 'string' && r.workspaceName.trim()) ||
+    (typeof r.projectPath === 'string' && r.projectPath.trim()
+      ? path.basename(r.projectPath.trim()) || r.projectPath.trim()
+      : 'Orca')
+  const launchedAt =
+    typeof r.launchedAt === 'number' && Number.isFinite(r.launchedAt)
+      ? r.launchedAt
+      : Date.now()
+  const updatedAt =
+    typeof r.updatedAt === 'number' && Number.isFinite(r.updatedAt)
+      ? r.updatedAt
+      : launchedAt
+  const agentState = normalizeSharedAgentState(r.state ?? r.agentState)
+  const surface =
+    r.surface === 'chat' || r.surface === 'terminal'
+      ? r.surface
+      : terminalId.startsWith('orca_session_id:')
+        ? 'chat'
+        : undefined
+
+  return {
+    terminalId,
+    ...(orcaSessionId ? { orcaSessionId } : {}),
+    ...(typeof r.paneKey === 'string' && r.paneKey.trim()
+      ? { paneKey: r.paneKey.trim() }
+      : {}),
+    taskId,
+    taskTitle,
+    ...(typeof r.subId === 'string' && r.subId.trim() ? { subId: r.subId.trim() } : {}),
+    ...(typeof r.subtaskTitle === 'string' && r.subtaskTitle
+      ? { subtaskTitle: r.subtaskTitle }
+      : {}),
+    workspaceId,
+    workspaceName,
+    ...(typeof r.projectPath === 'string' && r.projectPath.trim()
+      ? { projectPath: r.projectPath.trim() }
+      : {}),
+    ...(typeof r.branch === 'string' && r.branch.trim() ? { branch: r.branch.trim() } : {}),
+    ...(typeof r.createdBranch === 'boolean' ? { createdBranch: r.createdBranch } : {}),
+    agent,
+    ...(typeof r.effort === 'string' && r.effort.trim() ? { effort: r.effort.trim() } : {}),
+    ...(typeof r.model === 'string' && r.model.trim() ? { model: r.model.trim() } : {}),
+    ...(surface ? { surface } : {}),
+    agentState,
+    ...(typeof r.outcome === 'string' && r.outcome.trim() ? { outcome: r.outcome.trim() } : {}),
+    ...(typeof r.statusMessage === 'string' && r.statusMessage.trim()
+      ? { statusMessage: r.statusMessage.trim() }
+      : {}),
+    ...(typeof r.toolName === 'string' && r.toolName.trim()
+      ? { toolName: r.toolName.trim() }
+      : {}),
+    isLive: typeof r.isLive === 'boolean' ? r.isLive : agentState !== 'closed',
+    source: r.source === 'discovered' ? 'discovered' : 'dispatch',
+    launchedAt,
+    updatedAt
+  }
+}
+
+function serializeSharedDispatch(d: DispatchRecord): Record<string, unknown> {
+  const orcaSessionId = stripSessionPrefix(
+    d.orcaSessionId ??
+      (d.terminalId.startsWith('orca_session_id:') ? d.terminalId : undefined)
+  )
+  return {
+    id: d.terminalId,
+    handle: d.terminalId,
+    ...(orcaSessionId ? { orcaSessionId } : {}),
+    ...(d.paneKey ? { paneKey: d.paneKey } : {}),
+    taskId: d.taskId,
+    taskTitle: d.taskTitle,
+    ...(d.subId !== undefined ? { subId: d.subId } : {}),
+    ...(d.subtaskTitle !== undefined ? { subtaskTitle: d.subtaskTitle } : {}),
+    ...(d.workspaceId ? { worktreeId: d.workspaceId } : {}),
+    workspaceName: d.workspaceName,
+    ...(d.projectPath !== undefined ? { projectPath: d.projectPath } : {}),
+    ...(d.branch !== undefined ? { branch: d.branch } : {}),
+    ...(d.createdBranch !== undefined ? { createdBranch: d.createdBranch } : {}),
+    agent: d.agent,
+    ...(d.model !== undefined ? { model: d.model } : {}),
+    ...(d.effort !== undefined ? { effort: d.effort } : {}),
+    ...(d.surface !== undefined ? { surface: d.surface } : {}),
+    state: d.agentState,
+    ...(d.outcome !== undefined ? { outcome: d.outcome } : {}),
+    ...(d.statusMessage !== undefined ? { statusMessage: d.statusMessage } : {}),
+    ...(d.toolName !== undefined ? { toolName: d.toolName } : {}),
+    isLive: d.isLive ?? d.agentState !== 'closed',
+    source: d.source ?? 'dispatch',
+    launchedAt: d.launchedAt,
+    updatedAt: d.updatedAt
+  }
+}
+
+function parseSharedDispatchesEnvelope(raw: string): SharedDispatchesEnvelope | null {
+  try {
+    const parsed: unknown = JSON.parse(raw)
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null
+    const obj = parsed as Record<string, unknown>
+    if (obj.schemaVersion !== 1 || !Array.isArray(obj.dispatches)) return null
+    const revision =
+      typeof obj.revision === 'number' && Number.isInteger(obj.revision) && obj.revision >= 0
+        ? obj.revision
+        : 0
+    const dismissedKeys = Array.isArray(obj.dismissedKeys)
+      ? obj.dismissedKeys.filter(
+          (k): k is string => typeof k === 'string' && k.trim().length > 0
+        )
+      : []
+    return {
+      schemaVersion: 1,
+      revision,
+      updatedAt: typeof obj.updatedAt === 'string' ? obj.updatedAt : '',
+      dispatches: obj.dispatches.filter(
+        (item): item is Record<string, unknown> =>
+          Boolean(item) && typeof item === 'object' && !Array.isArray(item)
+      ),
+      dismissedKeys
+    }
+  } catch {
+    return null
+  }
+}
+
+async function readSharedDispatchesRaw(filePath: string): Promise<SharedDispatchesEnvelope> {
+  const { mainPath, lastGoodPath } = sharedDispatchPaths(filePath)
+  for (const candidate of [mainPath, lastGoodPath]) {
+    const raw = await fs.readFile(candidate, 'utf8').catch(() => null)
+    if (raw === null) continue
+    const parsed = parseSharedDispatchesEnvelope(raw)
+    if (parsed) return parsed
+  }
+  return { schemaVersion: 1, revision: 0, updatedAt: '', dispatches: [], dismissedKeys: [] }
+}
+
+async function withSharedDispatchLock<T>(
+  filePath: string,
+  fn: () => Promise<T>
+): Promise<T> {
+  const { dir, lockPath } = sharedDispatchPaths(filePath)
+  await fs.mkdir(dir, { recursive: true, mode: 0o700 })
+  const deadline = Date.now() + LOCK_TIMEOUT_MS
+  while (true) {
+    try {
+      const fh = await fs.open(lockPath, 'wx', 0o600)
+      try {
+        await fh.writeFile(
+          JSON.stringify({ pid: process.pid, createdAt: Date.now() }),
+          'utf8'
+        )
+      } finally {
+        await fh.close()
+      }
+      break
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== 'EEXIST') throw err
+      try {
+        const raw = await fs.readFile(lockPath, 'utf8')
+        const info = JSON.parse(raw) as { pid?: number; createdAt?: number }
+        const age = Date.now() - (typeof info.createdAt === 'number' ? info.createdAt : 0)
+        const dead = typeof info.pid === 'number' ? !isPidAlive(info.pid) : true
+        if ((dead && age > STALE_LOCK_DEAD_PID_MS) || age > STALE_LOCK_FORCE_MS) {
+          await fs.unlink(lockPath).catch(() => {})
+          continue
+        }
+      } catch {
+        const st = await fs.stat(lockPath).catch(() => null)
+        if (st && Date.now() - st.mtimeMs > STALE_LOCK_DEAD_PID_MS) {
+          await fs.unlink(lockPath).catch(() => {})
+          continue
+        }
+      }
+      if (Date.now() >= deadline) {
+        throw new Error('关联 Agent 状态文件锁超时')
+      }
+      await sleep(20 + Math.floor(Math.random() * 35))
+    }
+  }
+  try {
+    return await fn()
+  } finally {
+    await fs.unlink(lockPath).catch(() => {})
+  }
+}
+
+export async function statDispatchesSignature(filePath: string): Promise<string> {
+  if (isMemoryPath(filePath)) return 'mem:dispatches'
+  const { mainPath } = sharedDispatchPaths(filePath)
+  const st = await fs.stat(mainPath).catch(() => null)
+  if (!st) return 'missing'
+  return `${st.mtimeMs}:${st.size}`
+}
+
+export async function readSharedDispatches(filePath: string): Promise<DispatchRecord[]> {
+  if (isMemoryPath(filePath)) return []
+  const env = await readSharedDispatchesRaw(filePath)
+  const out: DispatchRecord[] = []
+  for (const item of env.dispatches) {
+    const parsed = parseSharedDispatchRecord(item)
+    if (parsed) out.push(parsed)
+  }
+  return out.slice(0, MAX_SHARED_DISPATCHES)
+}
+
+export async function writeSharedDispatches(
+  records: DispatchRecord[],
+  filePath: string
+): Promise<void> {
+  if (isMemoryPath(filePath)) return
+  await withSharedDispatchLock(filePath, async () => {
+    const paths = sharedDispatchPaths(filePath)
+    const current = await readSharedDispatchesRaw(filePath)
+    const activeKeys = new Set<string>()
+    for (const d of records) {
+      activeKeys.add(d.terminalId)
+      if (d.orcaSessionId) {
+        activeKeys.add(d.orcaSessionId)
+        activeKeys.add(`orca_session_id:${d.orcaSessionId}`)
+      }
+      if (d.paneKey) activeKeys.add(d.paneKey)
+    }
+    const nextEnvelope: SharedDispatchesEnvelope = {
+      schemaVersion: 1,
+      revision: current.revision + 1,
+      updatedAt: new Date().toISOString(),
+      dispatches: records.slice(0, MAX_SHARED_DISPATCHES).map(serializeSharedDispatch),
+      dismissedKeys: current.dismissedKeys.filter((k) => !activeKeys.has(k))
+    }
+    await atomicWriteJson(paths.mainPath, nextEnvelope)
+    await atomicWriteJson(paths.lastGoodPath, nextEnvelope)
   })
 }
