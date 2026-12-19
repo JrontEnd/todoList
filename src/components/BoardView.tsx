@@ -33,6 +33,8 @@ interface Props {
   onEditLineBackground?: (lineId: string) => void;
   dispatchesByTask?: Map<string, AgentDispatchRecord[]>;
   nowMs?: number;
+  onFocusAgent?: (record: AgentDispatchRecord) => void;
+  focusingAgentId?: string | null;
 }
 
 interface BoardDropTarget {
@@ -58,6 +60,8 @@ export function BoardView({
   onEditLineBackground,
   dispatchesByTask,
   nowMs,
+  onFocusAgent,
+  focusingAgentId,
 }: Props) {
   const [expanded, setExpanded] = useState<Record<string, boolean>>({});
   const [addingLine, setAddingLine] = useState(false);
@@ -222,6 +226,8 @@ export function BoardView({
                     onKeyboardReorder={moveTaskByKeyboard}
                     dispatchesByTask={dispatchesByTask}
                     nowMs={nowMs}
+                    onFocusAgent={onFocusAgent}
+                    focusingAgentId={focusingAgentId}
                   />
                 );
               })}
@@ -283,6 +289,8 @@ function Cell({
   onKeyboardReorder,
   dispatchesByTask,
   nowMs,
+  onFocusAgent,
+  focusingAgentId,
 }: {
   cellKey: string;
   status: Status;
@@ -312,6 +320,8 @@ function Cell({
   onKeyboardReorder: (taskId: string, placement: TaskDropPlacement) => void;
   dispatchesByTask?: Map<string, AgentDispatchRecord[]>;
   nowMs?: number;
+  onFocusAgent?: (record: AgentDispatchRecord) => void;
+  focusingAgentId?: string | null;
 }) {
   const compact = status === "todo";
   const capped = compact && tasks.length > TODO_CAP;
@@ -584,6 +594,8 @@ function Cell({
             onDragEnd={onDragEnd}
             onMovePrev={movePrev}
             onMoveNext={moveNext}
+            onFocusAgent={onFocusAgent}
+            focusingAgentId={focusingAgentId}
           />
         ) : (
           <TaskCard
@@ -608,6 +620,8 @@ function Cell({
             onDragEnd={onDragEnd}
             onMovePrev={movePrev}
             onMoveNext={moveNext}
+            onFocusAgent={onFocusAgent}
+            focusingAgentId={focusingAgentId}
           />
         );
       })}
@@ -683,6 +697,8 @@ function CompactRow({
   onDragEnd,
   onMovePrev,
   onMoveNext,
+  onFocusAgent,
+  focusingAgentId,
 }: {
   task: TaskModel;
   dispatches: AgentDispatchRecord[];
@@ -701,6 +717,8 @@ function CompactRow({
   onDragEnd: () => void;
   onMovePrev?: () => void;
   onMoveNext?: () => void;
+  onFocusAgent?: (record: AgentDispatchRecord) => void;
+  focusingAgentId?: string | null;
 }) {
   return (
     <div
@@ -776,7 +794,13 @@ function CompactRow({
       <span className="min-w-0 flex-1 truncate text-[13px] font-medium">
         {task.title}
       </span>
-      <TaskAgentBadge dispatches={dispatches} variant="compact" nowMs={nowMs} />
+      <TaskAgentBadge
+        dispatches={dispatches}
+        variant="compact"
+        nowMs={nowMs}
+        onFocus={onFocusAgent}
+        focusingId={focusingAgentId}
+      />
       <span className="flex-none text-xs text-muted">
         {formatMD(task.start)} 开始
       </span>
@@ -827,6 +851,8 @@ function TaskCard({
   onDragEnd,
   onMovePrev,
   onMoveNext,
+  onFocusAgent,
+  focusingAgentId,
 }: {
   task: TaskModel;
   dispatches: AgentDispatchRecord[];
@@ -845,6 +871,8 @@ function TaskCard({
   onDragEnd: () => void;
   onMovePrev?: () => void;
   onMoveNext?: () => void;
+  onFocusAgent?: (record: AgentDispatchRecord) => void;
+  focusingAgentId?: string | null;
 }) {
   return (
     <div
@@ -956,7 +984,13 @@ function TaskCard({
         {formatMD(task.end)} 截止
         <span className="ml-auto">{subtaskSummary(task)}</span>
       </span>
-      <TaskAgentBadge dispatches={dispatches} variant="card" nowMs={nowMs} />
+      <TaskAgentBadge
+        dispatches={dispatches}
+        variant="card"
+        nowMs={nowMs}
+        onFocus={onFocusAgent}
+        focusingId={focusingAgentId}
+      />
       <span className="mt-2 block">
         <ProgressBar pct={task.pct} color={task.color} />
       </span>

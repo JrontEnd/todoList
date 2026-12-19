@@ -44,6 +44,8 @@ interface Props {
   dispatchesByTask?: Map<string, AgentDispatchRecord[]>;
   dispatchesBySubtask?: Map<string, AgentDispatchRecord[]>;
   nowMs?: number;
+  onFocusAgent?: (record: AgentDispatchRecord) => void;
+  focusingAgentId?: string | null;
 }
 
 const th = "border-b border-edge bg-panel px-3 py-2.5 text-left font-semibold text-muted";
@@ -58,6 +60,8 @@ export function ListView({
   dispatchesByTask,
   dispatchesBySubtask,
   nowMs,
+  onFocusAgent,
+  focusingAgentId,
 }: Props) {
   const [open, setOpen] = useState<Record<string, boolean>>({});
   const [draggingSub, setDraggingSub] = useState<{
@@ -358,6 +362,8 @@ export function ListView({
                         dispatches={dispatchesByTask?.get(t.id) ?? []}
                         variant="inline"
                         nowMs={nowMs}
+                        onFocus={onFocusAgent}
+                        focusingId={focusingAgentId}
                       />
                     </div>
                   </td>
@@ -644,6 +650,8 @@ export function ListView({
                                 record={subPrimary}
                                 compact
                                 nowMs={nowMs}
+                                onFocus={onFocusAgent}
+                                focusing={focusingAgentId === subPrimary.id}
                               />
                             )}
                           </div>

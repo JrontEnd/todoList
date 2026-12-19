@@ -6,6 +6,8 @@ import type { JsonValue, OrcaWorkerApi } from 'orca/worker'
 import {
   buildModel,
   createEmptyPlannerData,
+  extractOrcaSessionId,
+  formatAgentTaskTitle,
   sortDispatches,
   STATUS_LABEL,
   stripSessionPrefix,
@@ -34,6 +36,7 @@ import {
   listInstalledAgents,
   listModelCatalog,
   resolveCliModelAndEffort,
+  setAgentTitleViaCli,
   validateNewBranchName
 } from './orcaCli'
 import {
@@ -150,9 +153,8 @@ function dispatchMatchesEvent(
   const payloadSid = stripSessionPrefix(payload.sessionId)
   const recordSid =
     stripSessionPrefix(record.orcaSessionId) ??
-    (record.terminalId.startsWith('orca_session_id:')
-      ? stripSessionPrefix(record.terminalId)
-      : undefined)
+    extractOrcaSessionId(record.terminalId) ??
+    extractOrcaSessionId(record.paneKey)
   if (payloadSid && recordSid && payloadSid === recordSid) return true
   if (payload.paneKey && record.paneKey && record.paneKey === payload.paneKey) return true
   return false
@@ -1139,10 +1141,23 @@ export default function activate(orca: OrcaWorkerApi): void {
       }).catch(() => {})
 
       const now = Date.now()
-      const inferredSid = stripSessionPrefix(
-        launchedSessionId ??
-          (terminalId.startsWith('orca_session_id:') ? terminalId : undefined)
-      )
+      const inferredSid =
+        stripSessionPrefix(launchedSessionId) ??
+        extractOrcaSessionId(terminalId) ??
+        (launchedSurface === 'chat' && terminalId && !terminalId.startsWith('term_')
+          ? stripSessionPrefix(terminalId)
+          : undefined)
+
+      const agentTitle = formatAgentTaskTitle(task.title, subtask?.title)
+      if (!isMemoryPath(filePath) && agentTitle) {
+        await setAgentTitleViaCli({
+          handle: terminalId,
+          orcaSessionId: inferredSid,
+          surface: launchedSurface,
+          title: agentTitle
+        }).catch(() => false)
+      }
+
       const dispatch: DispatchRecord = {
         terminalId,
         ...(inferredSid ? { orcaSessionId: inferredSid } : {}),

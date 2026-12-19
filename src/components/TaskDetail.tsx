@@ -18,7 +18,7 @@ import {
   SUBTASK_DRAG_MIME,
 } from "@/lib/subtaskDrag";
 import { STATUS_LABEL, STATUS_ORDER, type Subtask } from "@/lib/types";
-import { AgentStatusPill, TaskAgentSection } from "./AgentStatusBadge";
+import { AgentStatusPill, canFocusDispatch } from "./AgentStatusBadge";
 import { DispatchAgentDialog } from "./DispatchAgentDialog";
 import {
   ColorDot,
@@ -31,27 +31,44 @@ import {
 
 export function TaskDetail({
   task,
-  dispatches = [],
   dispatchesBySubtask,
-  orcaReachable = true,
   nowMs,
   onNotice,
   onEditLineBackground,
   onDeleteTask,
   onDeleteSubtask,
+  onFocusAgent,
+  focusingAgentId,
 }: {
   task: TaskModel | null;
-  dispatches?: AgentDispatchRecord[];
   dispatchesBySubtask?: Map<string, AgentDispatchRecord[]>;
-  orcaReachable?: boolean;
   nowMs?: number;
   onNotice?: (message: string) => void;
   onEditLineBackground?: (lineId: string) => void;
   onDeleteTask?: (task: TaskModel) => void;
   onDeleteSubtask?: (task: TaskModel, subtask: Subtask) => void;
+  onFocusAgent?: (record: AgentDispatchRecord) => void | Promise<void>;
+  focusingAgentId?: string | null;
 }) {
   const [draft, setDraft] = useState("");
-  const [focusingSubId, setFocusingSubId] = useState<string | null>(null);
+  const [localFocusingId, setLocalFocusingId] = useState<string | null>(null);
+  const activeFocusingId = focusingAgentId ?? localFocusingId;
+
+  const handleFocusRecord = async (record: AgentDispatchRecord) => {
+    if (onFocusAgent) {
+      await onFocusAgent(record);
+      return;
+    }
+    if (localFocusingId) return;
+    setLocalFocusingId(record.id);
+    const res = await agentDispatchActions.focus(record);
+    setLocalFocusingId(null);
+    if (!res.ok) {
+      onNotice?.(res.error ?? "无法跳转到 Orca 会话");
+    } else if (res.note) {
+      onNotice?.(res.note);
+    }
+  };
   const [dispatchTarget, setDispatchTarget] = useState<
     { kind: "task" } | { kind: "subtask"; subId: string } | null
   >(null);
@@ -190,13 +207,6 @@ export function TaskDetail({
           {formatMD(task.start)} – {formatMD(task.end)}
         </div>
       </div>
-
-      <TaskAgentSection
-        dispatches={dispatches}
-        orcaReachable={orcaReachable}
-        nowMs={nowMs}
-        onNotice={onNotice}
-      />
 
       <div>
         <div className="mb-1.5 flex justify-between text-[13px]">
@@ -398,7 +408,17 @@ export function TaskDetail({
                       canReorderSubtasks ? "pl-13" : "pl-8"
                     }`}
                   >
-                    <AgentStatusPill record={subPrimary} compact nowMs={nowMs} />
+                    <AgentStatusPill
+                      record={subPrimary}
+                      compact
+                      nowMs={nowMs}
+                      onFocus={
+                        canFocusDispatch(subPrimary)
+                          ? (rec) => void handleFocusRecord(rec)
+                          : undefined
+                      }
+                      focusing={activeFocusingId === subPrimary.id}
+                    />
                     {subDispatches.length > 1 && (
                       <span className="text-[10px] text-faint">
                         共 {subDispatches.length} 次
@@ -412,22 +432,19 @@ export function TaskDetail({
                         {subPrimary.branch}
                       </span>
                     )}
-                    {subPrimary.isLive && (
+                    {canFocusDispatch(subPrimary) && (
                       <button
                         type="button"
                         draggable={false}
-                        disabled={focusingSubId === s.id}
-                        onClick={async () => {
-                          setFocusingSubId(s.id);
-                          const res = await agentDispatchActions.focus(subPrimary);
-                          setFocusingSubId(null);
-                          if (!res.ok) {
-                            onNotice?.(res.error ?? "无法跳转到 Orca 会话");
-                          }
-                        }}
+                        disabled={activeFocusingId === subPrimary.id}
+                        onClick={() => void handleFocusRecord(subPrimary)}
                         className="ml-auto flex-none rounded px-1.5 py-0.5 text-[10px] font-medium text-accent hover:bg-[#EEF3FF] disabled:opacity-50"
                       >
-                        {focusingSubId === s.id ? "跳转中…" : "查看"}
+                        {activeFocusingId === subPrimary.id
+                          ? "跳转中…"
+                          : subPrimary.isLive
+                            ? "查看"
+                            : "工作区"}
                       </button>
                     )}
                   </div>

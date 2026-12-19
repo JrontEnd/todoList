@@ -78,8 +78,80 @@ export const DISPATCH_STARTUP_GRACE_MS = 20_000;
 export function stripSessionPrefix(raw?: string | null): string | undefined {
   const trimmed = raw?.trim();
   if (!trimmed) return undefined;
-  const cleaned = trimmed.replace(/^orca_session_id:/, "").trim();
-  return cleaned || undefined;
+  if (trimmed.startsWith("orca_session_id:")) {
+    const cleaned = trimmed.slice("orca_session_id:".length).trim();
+    return cleaned || undefined;
+  }
+  if (trimmed.startsWith("structured-agent-session-")) {
+    const withoutPrefix = trimmed.slice("structured-agent-session-".length);
+    const colonIdx = withoutPrefix.indexOf(":");
+    const cleaned = (colonIdx >= 0 ? withoutPrefix.slice(0, colonIdx) : withoutPrefix).trim();
+    return cleaned || undefined;
+  }
+  return trimmed;
+}
+
+export function extractOrcaSessionId(raw?: string | null): string | undefined {
+  const trimmed = raw?.trim();
+  if (!trimmed) return undefined;
+  if (
+    trimmed.startsWith("orca_session_id:") ||
+    trimmed.startsWith("structured-agent-session-")
+  ) {
+    return stripSessionPrefix(trimmed);
+  }
+  return undefined;
+}
+
+const MAX_AGENT_TITLE_LENGTH = 120;
+
+export function formatAgentTaskTitle(
+  taskTitle: string,
+  subtaskTitle?: string | null,
+): string {
+  const raw = (subtaskTitle?.trim() || taskTitle?.trim() || "")
+    .replace(/\s+/g, " ")
+    .trim();
+  if (!raw) return "";
+  if (raw.length <= MAX_AGENT_TITLE_LENGTH) return raw;
+  return `${raw.slice(0, MAX_AGENT_TITLE_LENGTH - 1).trimEnd()}…`;
+}
+
+export function buildOrcaRenameArgs(input: {
+  handle?: string | null;
+  orcaSessionId?: string | null;
+  surface?: "chat" | "terminal";
+  title: string;
+}): { kind: "chat" | "terminal"; args: string[] } | null {
+  const cleanTitle = input.title.replace(/\s+/g, " ").trim();
+  if (!cleanTitle) return null;
+
+  const handle = input.handle?.trim() ?? "";
+  if (handle.startsWith("term_")) {
+    return {
+      kind: "terminal",
+      args: ["terminal", "rename", "--terminal", handle, `--title=${cleanTitle}`],
+    };
+  }
+
+  const isChat =
+    input.surface === "chat" ||
+    handle.startsWith("orca_session_id:") ||
+    handle.startsWith("structured-agent-session-");
+
+  if (isChat) {
+    const sessionId =
+      stripSessionPrefix(input.orcaSessionId) ??
+      extractOrcaSessionId(handle) ??
+      (handle ? stripSessionPrefix(handle) : undefined);
+    if (!sessionId) return null;
+    return {
+      kind: "chat",
+      args: ["chat", "rename", "--session", sessionId, `--name=${cleanTitle}`],
+    };
+  }
+
+  return null;
 }
 
 export function normalizeAgentState(raw?: string | null): AgentLiveState {
@@ -213,16 +285,14 @@ export function getDispatchKeys(record: {
   };
   push(record.id);
   push(record.handle);
-  const sid = stripSessionPrefix(record.orcaSessionId ?? record.handle);
-  if (sid && record.handle?.startsWith("orca_session_id:")) {
+  const sid =
+    stripSessionPrefix(record.orcaSessionId) ??
+    extractOrcaSessionId(record.handle) ??
+    extractOrcaSessionId(record.paneKey);
+  if (sid) {
     push(sid);
     push(`orca_session_id:${sid}`);
-  } else if (record.orcaSessionId) {
-    const cleanSid = stripSessionPrefix(record.orcaSessionId);
-    if (cleanSid) {
-      push(cleanSid);
-      push(`orca_session_id:${cleanSid}`);
-    }
+    push(`structured-agent-session-${sid}`);
   }
   push(record.paneKey);
   return keys;
@@ -235,14 +305,14 @@ export function dispatchesMatchLiveAgent(
   if (record.handle && live.address && record.handle === live.address) {
     return true;
   }
-  const recSid = stripSessionPrefix(record.orcaSessionId) ??
-    (record.handle.startsWith("orca_session_id:")
-      ? stripSessionPrefix(record.handle)
-      : undefined);
-  const liveSid = stripSessionPrefix(live.orcaSessionId) ??
-    (live.address.startsWith("orca_session_id:")
-      ? stripSessionPrefix(live.address)
-      : undefined);
+  const recSid =
+    stripSessionPrefix(record.orcaSessionId) ??
+    extractOrcaSessionId(record.handle) ??
+    extractOrcaSessionId(record.paneKey);
+  const liveSid =
+    stripSessionPrefix(live.orcaSessionId) ??
+    extractOrcaSessionId(live.address) ??
+    extractOrcaSessionId(live.paneKey);
   if (recSid && liveSid && recSid === liveSid) {
     return true;
   }

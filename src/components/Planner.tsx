@@ -2,6 +2,8 @@
 
 import { useRef, useState } from "react";
 import {
+  formatAgentLabel,
+  getAgentStateLabel,
   isAgentActiveState,
   summarizeTaskDispatches,
   type AgentDispatchRecord,
@@ -12,7 +14,11 @@ import { addDays, formatMD, startOfWeek } from "@/lib/dates";
 import { plannerActions, usePlanner, usePlannerSync } from "@/lib/store";
 import type { Subtask } from "@/lib/types";
 import { useToday } from "@/lib/useToday";
-import { AgentStateDot } from "./AgentStatusBadge";
+import {
+  AgentStateDot,
+  canFocusDispatch,
+  JumpArrowIcon,
+} from "./AgentStatusBadge";
 import { BoardView } from "./BoardView";
 import { ConfirmDeleteDialog, type DeleteTarget } from "./ConfirmDeleteDialog";
 import { LineBackgroundDialog } from "./LineBackgroundDialog";
@@ -41,6 +47,7 @@ export default function Planner() {
   const [editingLineId, setEditingLineId] = useState<string | null>(null);
   const [deleteTarget, setDeleteTarget] = useState<DeleteTarget | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
+  const [focusingAgentId, setFocusingAgentId] = useState<string | null>(null);
   const importInputRef = useRef<HTMLInputElement>(null);
 
   // 服务端渲染和首次水合时还没有「今天」和本地存储里的数据，先显示骨架
@@ -165,6 +172,41 @@ export default function Planner() {
     }
   };
 
+  const handleFocusAgent = async (record: AgentDispatchRecord) => {
+    if (focusingAgentId) return;
+    setFocusingAgentId(record.id);
+    const res = await agentDispatchActions.focus(record);
+    setFocusingAgentId(null);
+    if (!res.ok) {
+      setNotice(res.error ?? "无法跳转到 Orca");
+      return;
+    }
+
+    const host =
+      typeof window !== "undefined" ? window.location.hostname : "localhost";
+    const isLoopback =
+      host === "localhost" ||
+      host === "127.0.0.1" ||
+      host === "::1" ||
+      host === "[::1]";
+    const targetDesc = record.branch
+      ? `${record.workspaceName} (${record.branch})`
+      : record.workspaceName;
+    const kindLabel = res.method === "terminal" ? "终端" : "工作区";
+
+    if (res.note) {
+      setNotice(res.note);
+    } else if (!isLoopback) {
+      setNotice(`已在宿主机 Orca 切换到${kindLabel}：${targetDesc}`);
+    } else if (res.windowRaised === false) {
+      setNotice(
+        `已在 Orca 切换到${kindLabel}：${targetDesc}（如窗口未自动置前，请手动切到 Orca）`,
+      );
+    } else {
+      setNotice(`已跳转到 Orca ${kindLabel}：${targetDesc}`);
+    }
+  };
+
   return (
     <div className="flex min-h-screen flex-col">
       <header className="flex flex-wrap items-center gap-4 border-b border-edge bg-white px-7 py-4">
@@ -236,48 +278,94 @@ export default function Planner() {
         )}
 
         <div className="ml-auto flex flex-wrap items-center gap-2 text-xs">
-          {(agentOverview.total > 0 || !agentState.orcaReachable) && (
-            <button
-              type="button"
-              onClick={() => void agentDispatchActions.refresh(true)}
-              title={
-                !agentState.orcaReachable
-                  ? "暂未连接到本地 Orca 运行时，点击重试刷新"
-                  : `关联 Agent：${agentOverview.workingCount} 执行中 · ${agentOverview.blockedCount} 等待确认 · ${agentOverview.doneCount} 已完成（实时同步，点击立即刷新）`
-              }
-              className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 transition-colors ${
-                !agentState.orcaReachable
-                  ? "border-[#FECACA] bg-[#FEF2F2] text-[#B42318]"
-                  : agentOverview.blockedCount > 0
-                    ? "border-[#FED7AA] bg-[#FFF7ED] text-[#B45309] hover:bg-[#FFEDD5]"
-                    : agentOverview.workingCount > 0
-                      ? "border-[#CFE0FF] bg-[#EEF3FF] text-[#1F3FB0] hover:bg-[#DFE9FF]"
-                      : "border-edge bg-panel text-muted hover:bg-white hover:text-ink"
-              }`}
-            >
-              {!agentState.orcaReachable ? (
-                <>
-                  <span className="size-1.5 rounded-full bg-[#B42318]" />
-                  <span>Orca 离线</span>
-                </>
-              ) : agentOverview.primary ? (
-                <>
-                  <AgentStateDot
-                    state={agentOverview.primary.state}
-                    outcome={agentOverview.primary.outcome}
-                    size="xs"
-                  />
-                  <span>
-                    {agentOverview.blockedCount > 0
-                      ? `Agent 等待确认 ${agentOverview.blockedCount}`
-                      : agentOverview.workingCount > 0
-                        ? `Agent 执行中 ${agentOverview.workingCount}`
-                        : `关联 Agent ${agentOverview.total}`}
-                  </span>
-                </>
-              ) : null}
-            </button>
-          )}
+          {(agentOverview.total > 0 || !agentState.orcaReachable) && (() => {
+            const primary = agentOverview.primary;
+            const canJumpOverview = Boolean(
+              agentState.orcaReachable && canFocusDispatch(primary),
+            );
+            const isJumpingOverview = Boolean(
+              primary && focusingAgentId === primary.id,
+            );
+            const overviewToneClass = !agentState.orcaReachable
+              ? "border-[#FECACA] bg-[#FEF2F2] text-[#B42318]"
+              : agentOverview.blockedCount > 0
+                ? "border-[#FED7AA] bg-[#FFF7ED] text-[#B45309] hover:bg-[#FFEDD5]"
+                : agentOverview.workingCount > 0
+                  ? "border-[#CFE0FF] bg-[#EEF3FF] text-[#1F3FB0] hover:bg-[#DFE9FF]"
+                  : "border-edge bg-panel text-muted hover:bg-white hover:text-ink";
+            return (
+              <div className="inline-flex items-center gap-1">
+                <button
+                  type="button"
+                  disabled={isJumpingOverview}
+                  onClick={() => {
+                    if (canJumpOverview && primary) {
+                      void handleFocusAgent(primary);
+                    } else {
+                      void agentDispatchActions.refresh(true);
+                    }
+                  }}
+                  title={
+                    !agentState.orcaReachable
+                      ? "暂未连接到本地 Orca 运行时，点击重试刷新"
+                      : primary && canJumpOverview
+                        ? [
+                            `关联 Agent：${agentOverview.workingCount} 执行中 · ${agentOverview.blockedCount} 等待确认 · ${agentOverview.doneCount} 已完成`,
+                            `点击一键跳转到 Orca：${formatAgentLabel(primary.agent)} · ${getAgentStateLabel(primary.state, primary.outcome)}（${primary.subtaskTitle || primary.taskTitle}）`,
+                          ].join("\n")
+                        : `关联 Agent：${agentOverview.workingCount} 执行中 · ${agentOverview.blockedCount} 等待确认 · ${agentOverview.doneCount} 已完成（点击刷新）`
+                  }
+                  className={`group/jump inline-flex cursor-pointer items-center gap-1.5 rounded-full border px-2.5 py-1 transition-colors disabled:cursor-wait disabled:opacity-70 ${overviewToneClass}`}
+                >
+                  {!agentState.orcaReachable ? (
+                    <>
+                      <span className="size-1.5 rounded-full bg-[#B42318]" />
+                      <span>Orca 离线</span>
+                    </>
+                  ) : primary ? (
+                    <>
+                      <AgentStateDot
+                        state={primary.state}
+                        outcome={primary.outcome}
+                        size="xs"
+                      />
+                      <span>
+                        {isJumpingOverview
+                          ? "跳转 Orca 中…"
+                          : agentOverview.blockedCount > 0
+                            ? `Agent 等待确认 ${agentOverview.blockedCount}`
+                            : agentOverview.workingCount > 0
+                              ? `Agent 执行中 ${agentOverview.workingCount}`
+                              : `关联 Agent ${agentOverview.total}`}
+                      </span>
+                      {canJumpOverview && !isJumpingOverview && (
+                        <JumpArrowIcon className="size-3" />
+                      )}
+                    </>
+                  ) : null}
+                </button>
+                {canJumpOverview && (
+                  <button
+                    type="button"
+                    onClick={() => void agentDispatchActions.refresh(true)}
+                    title="立即刷新关联 Agent 状态"
+                    aria-label="立即刷新关联 Agent 状态"
+                    className="inline-flex size-6 cursor-pointer items-center justify-center rounded-full border border-edge bg-white text-muted transition-colors hover:bg-panel hover:text-ink"
+                  >
+                    <svg viewBox="0 0 16 16" fill="none" className="size-3" aria-hidden="true">
+                      <path
+                        d="M13 8A5 5 0 1 1 11.4 4.35M13 3.5V6.5H10"
+                        stroke="currentColor"
+                        strokeWidth="1.4"
+                        strokeLinecap="round"
+                        strokeLinejoin="round"
+                      />
+                    </svg>
+                  </button>
+                )}
+              </div>
+            );
+          })()}
           <span
             title={sync.filePath || "本地共享数据文件"}
             className={`inline-flex items-center gap-1.5 rounded-full px-2.5 py-1 ${
@@ -395,6 +483,8 @@ export default function Planner() {
               onEditLineBackground={setEditingLineId}
               dispatchesByTask={dispatchesByTask}
               nowMs={nowMs}
+              onFocusAgent={(rec) => void handleFocusAgent(rec)}
+              focusingAgentId={focusingAgentId}
             />
           )}
           {view === "list" && (
@@ -407,6 +497,8 @@ export default function Planner() {
               dispatchesByTask={dispatchesByTask}
               dispatchesBySubtask={dispatchesBySubtask}
               nowMs={nowMs}
+              onFocusAgent={(rec) => void handleFocusAgent(rec)}
+              focusingAgentId={focusingAgentId}
             />
           )}
           {view === "time" && (
@@ -420,20 +512,22 @@ export default function Planner() {
               onEditLineBackground={setEditingLineId}
               dispatchesByTask={dispatchesByTask}
               nowMs={nowMs}
+              onFocusAgent={(rec) => void handleFocusAgent(rec)}
+              focusingAgentId={focusingAgentId}
             />
           )}
         </main>
         <TaskDetail
           key={selected?.id ?? "none"}
           task={selected}
-          dispatches={selected ? (dispatchesByTask.get(selected.id) ?? []) : []}
           dispatchesBySubtask={dispatchesBySubtask}
-          orcaReachable={agentState.orcaReachable}
           nowMs={nowMs}
           onNotice={setNotice}
           onEditLineBackground={setEditingLineId}
           onDeleteTask={handleRequestDeleteTask}
           onDeleteSubtask={handleRequestDeleteSubtask}
+          onFocusAgent={handleFocusAgent}
+          focusingAgentId={focusingAgentId}
         />
       </div>
 
