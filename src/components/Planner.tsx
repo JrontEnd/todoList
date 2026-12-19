@@ -24,6 +24,7 @@ import { ConfirmDeleteDialog, type DeleteTarget } from "./ConfirmDeleteDialog";
 import { LineBackgroundDialog } from "./LineBackgroundDialog";
 import { ListView } from "./ListView";
 import { NewTaskDialog } from "./NewTaskDialog";
+import { SubtaskDetailDialog } from "./SubtaskDetailDialog";
 import { TaskDetail } from "./TaskDetail";
 import { TimelineView } from "./TimelineView";
 import { ColorDot } from "./ui";
@@ -45,6 +46,10 @@ export default function Planner() {
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [creating, setCreating] = useState(false);
   const [editingLineId, setEditingLineId] = useState<string | null>(null);
+  const [editingSubtaskRef, setEditingSubtaskRef] = useState<{
+    taskId: string;
+    subId: string;
+  } | null>(null);
   const [deleteTarget, setDeleteTarget] = useState<DeleteTarget | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [focusingAgentId, setFocusingAgentId] = useState<string | null>(null);
@@ -67,6 +72,16 @@ export default function Planner() {
   const weekStart = startOfWeek(today);
 
   const taskById = new Map(tasks.map((t) => [t.id, t]));
+  const editingSubtaskTarget = (() => {
+    if (!editingSubtaskRef) return null;
+    const currentTask = taskById.get(editingSubtaskRef.taskId);
+    if (!currentTask) return null;
+    const currentSub = currentTask.subtasks.find(
+      (s) => s.id === editingSubtaskRef.subId,
+    );
+    if (!currentSub) return null;
+    return { task: currentTask, subtask: currentSub };
+  })();
   const liveDispatches = agentState.dispatches.filter((rec) => {
     const task = taskById.get(rec.taskId);
     if (!task) return false;
@@ -494,6 +509,9 @@ export default function Planner() {
               onSelect={setSelectedId}
               onDeleteTask={handleRequestDeleteTask}
               onDeleteSubtask={handleRequestDeleteSubtask}
+              onEditSubtaskDetail={(task, subtask) =>
+                setEditingSubtaskRef({ taskId: task.id, subId: subtask.id })
+              }
               dispatchesByTask={dispatchesByTask}
               dispatchesBySubtask={dispatchesBySubtask}
               nowMs={nowMs}
@@ -524,6 +542,9 @@ export default function Planner() {
           nowMs={nowMs}
           onNotice={setNotice}
           onEditLineBackground={setEditingLineId}
+          onEditSubtaskDetail={(task, subtask) =>
+            setEditingSubtaskRef({ taskId: task.id, subId: subtask.id })
+          }
           onDeleteTask={handleRequestDeleteTask}
           onDeleteSubtask={handleRequestDeleteSubtask}
           onFocusAgent={handleFocusAgent}
@@ -550,6 +571,19 @@ export default function Planner() {
           onClose={() => setEditingLineId(null)}
           onSaved={(message) => {
             setEditingLineId(null);
+            setNotice(message);
+          }}
+        />
+      )}
+
+      {editingSubtaskTarget && (
+        <SubtaskDetailDialog
+          key={`${editingSubtaskTarget.task.id}:${editingSubtaskTarget.subtask.id}`}
+          task={editingSubtaskTarget.task}
+          subtask={editingSubtaskTarget.subtask}
+          onClose={() => setEditingSubtaskRef(null)}
+          onSaved={(message) => {
+            setEditingSubtaskRef(null);
             setNotice(message);
           }}
         />

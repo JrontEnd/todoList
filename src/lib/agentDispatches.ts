@@ -346,7 +346,7 @@ export function parseTodoPromptContext(
     const taskMatch =
       /-\s*所属父任务：(.+?)(?=\s+-\s*所属工作线：|$)/.exec(flat);
     const lineMatch =
-      /-\s*所属工作线：(.+?)(?=\s+-\s*(?:项目背景|父任务进度|计划时间|完整子任务上下文|补充要求)：|$)/.exec(
+      /-\s*所属工作线：(.+?)(?=\s+-\s*(?:项目背景|父任务进度|计划时间|任务详情|完整子任务上下文|补充要求)：|$)/.exec(
         flat,
       );
     const subtaskTitle = subMatch?.[1]?.trim();

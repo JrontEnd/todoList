@@ -326,6 +326,9 @@ export function DispatchAgentDialog({ task, subtask, onClose, onDispatched }: Pr
   const [editingBg, setEditingBg] = useState(false);
   const [bgDraft, setBgDraft] = useState(task.lineBackground);
   const [savingBg, setSavingBg] = useState(false);
+  const [editingSubDetail, setEditingSubDetail] = useState(false);
+  const [subDetailDraft, setSubDetailDraft] = useState(subtask?.detail ?? "");
+  const [savingSubDetail, setSavingSubDetail] = useState(false);
 
   // Popover toggles
   const [openMenu, setOpenMenu] = useState<"none" | "project" | "branch">("none");
@@ -536,8 +539,32 @@ export function DispatchAgentDialog({ task, subtask, onClose, onDispatched }: Pr
     return true;
   };
 
+  const handleSaveSubDetail = async (): Promise<boolean> => {
+    if (!subtask || savingSubDetail) return false;
+    const trimmedNext = subDetailDraft.trim();
+    const trimmedCurrent = (subtask.detail ?? "").trim();
+    if (trimmedNext === trimmedCurrent) {
+      setEditingSubDetail(false);
+      return true;
+    }
+    setSavingSubDetail(true);
+    setError(null);
+    const res = await plannerActions.setSubtaskDetail(
+      task.id,
+      subtask.id,
+      subDetailDraft,
+    );
+    setSavingSubDetail(false);
+    if (!res.ok) {
+      setError(res.error ?? "保存子任务详情失败");
+      return false;
+    }
+    setEditingSubDetail(false);
+    return true;
+  };
+
   const handleDispatch = async (surface: LaunchSurface) => {
-    if (submittingSurface || savingBg) return;
+    if (submittingSurface || savingBg || savingSubDetail) return;
     if (!trimmedPath) {
       setError("请选择项目或输入项目地址");
       return;
@@ -552,6 +579,21 @@ export function DispatchAgentDialog({ task, subtask, onClose, onDispatched }: Pr
           throw new Error(bgRes.error ?? "保存项目背景失败，已取消派发");
         }
         setEditingBg(false);
+      }
+      if (
+        subtask &&
+        editingSubDetail &&
+        subDetailDraft.trim() !== (subtask.detail ?? "").trim()
+      ) {
+        const detailRes = await plannerActions.setSubtaskDetail(
+          task.id,
+          subtask.id,
+          subDetailDraft,
+        );
+        if (!detailRes.ok) {
+          throw new Error(detailRes.error ?? "保存子任务详情失败，已取消派发");
+        }
+        setEditingSubDetail(false);
       }
       const resolvedBranch = activeBranches.some((b) => b.branch === branch.trim())
         ? branch.trim()
@@ -648,9 +690,12 @@ export function DispatchAgentDialog({ task, subtask, onClose, onDispatched }: Pr
     <div
       className="fixed inset-0 z-50 flex items-center justify-center bg-[rgba(15,23,42,.32)] p-4 backdrop-blur-[1px]"
       onKeyDown={(e) => {
-        if (e.key === "Escape" && !submittingSurface && !savingBg) {
+        if (e.key === "Escape" && !submittingSurface && !savingBg && !savingSubDetail) {
           if (openMenu !== "none") {
             setOpenMenu("none");
+          } else if (editingSubDetail) {
+            setSubDetailDraft(subtask?.detail ?? "");
+            setEditingSubDetail(false);
           } else if (editingBg) {
             setBgDraft(task.lineBackground);
             setEditingBg(false);
@@ -663,7 +708,14 @@ export function DispatchAgentDialog({ task, subtask, onClose, onDispatched }: Pr
         }
       }}
       onClick={(e) => {
-        if (e.target === e.currentTarget && !submittingSurface && !savingBg) onClose();
+        if (
+          e.target === e.currentTarget &&
+          !submittingSurface &&
+          !savingBg &&
+          !savingSubDetail
+        ) {
+          onClose();
+        }
       }}
     >
       <div
@@ -692,7 +744,7 @@ export function DispatchAgentDialog({ task, subtask, onClose, onDispatched }: Pr
           </div>
           <button
             type="button"
-            disabled={!!submittingSurface || savingBg}
+            disabled={!!submittingSurface || savingBg || savingSubDetail}
             onClick={onClose}
             aria-label="关闭"
             className="flex size-7 flex-none items-center justify-center rounded-lg text-base text-[#6B7280] transition-colors hover:bg-[#F3F4F6] hover:text-[#111318]"
@@ -1102,6 +1154,82 @@ export function DispatchAgentDialog({ task, subtask, onClose, onDispatched }: Pr
             )}
           </div>
 
+          {/* Row 2.5: Subtask Detail (auto-attached to prompt when dispatching a subtask) */}
+          {subtask && (
+            <div className="flex flex-col gap-1.5">
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex min-w-0 items-center gap-1.5">
+                  <span className="truncate text-xs font-medium text-[#6B7280]">
+                    任务详情（当前子任务）
+                  </span>
+                  {subtask.detail && !editingSubDetail && (
+                    <span className="flex-none rounded bg-[#EEF3FF] px-1.5 py-0.5 text-[10px] font-medium text-accent">
+                      自动传入
+                    </span>
+                  )}
+                </div>
+                {!editingSubDetail && (
+                  <button
+                    type="button"
+                    disabled={!!submittingSurface}
+                    onClick={() => {
+                      setSubDetailDraft(subtask.detail ?? "");
+                      setEditingSubDetail(true);
+                    }}
+                    className="flex-none rounded px-1.5 py-0.5 text-[11px] font-medium text-[#4B5563] transition-colors hover:bg-[#F3F4F6] hover:text-[#111318]"
+                  >
+                    {subtask.detail ? "编辑" : "+ 添加"}
+                  </button>
+                )}
+              </div>
+              {editingSubDetail ? (
+                <div className="flex flex-col gap-2 rounded-xl border border-[#D1D5DB] bg-[#FAFAFB] p-2.5">
+                  <textarea
+                    autoFocus
+                    rows={4}
+                    disabled={!!submittingSurface || savingSubDetail}
+                    value={subDetailDraft}
+                    onChange={(e) => setSubDetailDraft(e.target.value)}
+                    placeholder="填写该子任务的需求说明、实现要点或验收标准，保存后将在派发 Agent 时自动传入…"
+                    className="w-full resize-y rounded-lg border border-[#E5E7EB] bg-white px-2.5 py-1.5 text-xs leading-relaxed text-[#111318] placeholder:text-[#9CA3AF] focus:border-[#9CA3AF] focus:outline-none"
+                  />
+                  <div className="flex items-center justify-end gap-1.5">
+                    <button
+                      type="button"
+                      disabled={savingSubDetail}
+                      onClick={() => {
+                        setSubDetailDraft(subtask.detail ?? "");
+                        setEditingSubDetail(false);
+                      }}
+                      className="rounded-md px-2 py-1 text-xs text-[#6B7280] hover:bg-[#EFEFF2] hover:text-[#111318]"
+                    >
+                      取消
+                    </button>
+                    <button
+                      type="button"
+                      disabled={savingSubDetail || !!submittingSurface}
+                      onClick={() => void handleSaveSubDetail()}
+                      className="rounded-md bg-[#111318] px-2.5 py-1 text-xs font-medium text-white hover:bg-[#232730] disabled:opacity-50"
+                    >
+                      {savingSubDetail ? "保存中…" : "保存详情"}
+                    </button>
+                  </div>
+                </div>
+              ) : subtask.detail ? (
+                <div
+                  title={subtask.detail}
+                  className="rounded-xl border border-[#E5E7EB] bg-[#FAFAFB] px-3 py-2 text-xs leading-relaxed text-[#374151]"
+                >
+                  <p className="m-0 line-clamp-3 whitespace-pre-line">{subtask.detail}</p>
+                </div>
+              ) : (
+                <p className="m-0 rounded-xl border border-dashed border-[#E5E7EB] bg-[#FAFAFB] px-3 py-2 text-xs text-[#9CA3AF]">
+                  尚未编写子任务详情，点击右上角「+ 添加」可保存并在派发时自动传入 Agent。
+                </p>
+              )}
+            </div>
+          )}
+
           {/* Row 3: Optional Extra Note */}
           <div className="flex flex-col gap-1.5">
             <span className="text-xs font-medium text-[#6B7280]">补充说明 [可选]</span>
@@ -1294,7 +1422,7 @@ export function DispatchAgentDialog({ task, subtask, onClose, onDispatched }: Pr
           <div className="grid grid-cols-2 gap-2.5 pt-1">
             <button
               type="button"
-              disabled={!!submittingSurface || savingBg || !trimmedPath}
+              disabled={!!submittingSurface || savingBg || savingSubDetail || !trimmedPath}
               onClick={() => void handleDispatch("terminal")}
               className="flex h-10 items-center justify-center gap-2 rounded-xl border border-[#E2E4E9] bg-white px-3 text-[13px] font-medium text-[#111318] transition-colors hover:bg-[#F7F8FA] disabled:opacity-50"
             >
@@ -1308,7 +1436,7 @@ export function DispatchAgentDialog({ task, subtask, onClose, onDispatched }: Pr
 
             <button
               type="button"
-              disabled={!!submittingSurface || savingBg || !trimmedPath}
+              disabled={!!submittingSurface || savingBg || savingSubDetail || !trimmedPath}
               onClick={() => void handleDispatch("chat")}
               className="flex h-10 items-center justify-center gap-2 rounded-xl bg-[#111318] px-3 text-[13px] font-medium text-white transition-colors hover:bg-[#232730] disabled:opacity-50"
             >

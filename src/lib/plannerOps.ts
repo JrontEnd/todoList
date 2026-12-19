@@ -46,7 +46,8 @@ export type PlannerOperation =
   | { op: "setTaskDates"; taskId: string; start: string; end: string }
   | { op: "setManualStatus"; taskId: string; status: Status }
   | { op: "toggleSubtask"; taskId: string; subId: string }
-  | { op: "addSubtask"; id?: string; taskId: string; title: string }
+  | { op: "addSubtask"; id?: string; taskId: string; title: string; detail?: string }
+  | { op: "setSubtaskDetail"; taskId: string; subId: string; detail: string }
   | { op: "removeSubtask"; taskId: string; subId: string }
   | { op: "reorderSubtask"; taskId: string; subId: string; toIndex: number }
   | { op: "importMerge"; data: PlannerData }
@@ -165,7 +166,8 @@ export function validatePlannerData(
       if (
         !isNonEmptyString(sub.id) ||
         typeof sub.title !== "string" ||
-        typeof sub.done !== "boolean"
+        typeof sub.done !== "boolean" ||
+        (sub.detail !== undefined && typeof sub.detail !== "string")
       ) {
         return { ok: false, error: `tasks[${i}].subtasks[${j}] 字段不合法` };
       }
@@ -173,7 +175,13 @@ export function validatePlannerData(
         return { ok: false, error: `子任务 ID 重复: ${sub.id}` };
       }
       subIds.add(sub.id);
-      subtasks.push({ id: sub.id, title: sub.title, done: sub.done });
+      const detail = typeof sub.detail === "string" ? sub.detail.trim() : "";
+      subtasks.push({
+        id: sub.id,
+        title: sub.title,
+        done: sub.done,
+        ...(detail ? { detail } : {}),
+      });
     }
 
     tasks.push({
@@ -248,7 +256,14 @@ export function isValidPlannerOperation(value: unknown): value is PlannerOperati
       return (
         (v.id === undefined || isNonEmptyString(v.id)) &&
         isNonEmptyString(v.taskId) &&
-        typeof v.title === "string"
+        typeof v.title === "string" &&
+        (v.detail === undefined || typeof v.detail === "string")
+      );
+    case "setSubtaskDetail":
+      return (
+        isNonEmptyString(v.taskId) &&
+        isNonEmptyString(v.subId) &&
+        typeof v.detail === "string"
       );
     case "reorderSubtask":
       return (
@@ -505,6 +520,7 @@ export function applyPlannerOperation(
     case "addSubtask": {
       const title = operation.title.trim();
       if (!title) return { next: data, changed: false };
+      const detail = operation.detail?.trim() ?? "";
       let changed = false;
       let createdId: string | undefined;
       const tasks = data.tasks.map((t) => {
@@ -516,7 +532,10 @@ export function applyPlannerOperation(
         }
         changed = true;
         createdId = subId;
-        const subtasks = [...t.subtasks, { id: subId, title, done: false }];
+        const subtasks = [
+          ...t.subtasks,
+          { id: subId, title, done: false, ...(detail ? { detail } : {}) },
+        ];
         const doneCount = subtasks.filter((s) => s.done).length;
         const manualStatus: Status =
           doneCount > 0
@@ -527,6 +546,29 @@ export function applyPlannerOperation(
         return { ...t, subtasks, manualStatus };
       });
       return { next: changed ? { ...data, tasks } : data, changed, createdId };
+    }
+
+    case "setSubtaskDetail": {
+      const nextDetail = operation.detail.trim();
+      let changed = false;
+      const tasks = data.tasks.map((t) => {
+        if (t.id !== operation.taskId) return t;
+        let subChanged = false;
+        const subtasks = t.subtasks.map((s) => {
+          if (s.id !== operation.subId) return s;
+          const prevDetail = s.detail?.trim() ?? "";
+          if (prevDetail === nextDetail) return s;
+          subChanged = true;
+          if (nextDetail) {
+            return { ...s, detail: nextDetail };
+          }
+          return { id: s.id, title: s.title, done: s.done };
+        });
+        if (!subChanged) return t;
+        changed = true;
+        return { ...t, subtasks };
+      });
+      return { next: changed ? { ...data, tasks } : data, changed };
     }
 
     case "removeSubtask": {
@@ -593,18 +635,46 @@ export function applyPlannerOperation(
       const mergedLines = [...updatedExistingLines, ...addedLines];
       const validLineIds = new Set(mergedLines.map((l) => l.id));
 
+      const incomingSubDetailByKey = new Map<string, string>();
+      for (const t of checked.data.tasks) {
+        for (const s of t.subtasks) {
+          const detail = s.detail?.trim();
+          if (detail) {
+            incomingSubDetailByKey.set(`${t.id}:${s.id}`, detail);
+          }
+        }
+      }
+      let subDetailFilled = false;
+      const updatedExistingTasks = data.tasks.map((t) => {
+        let taskChanged = false;
+        const subtasks = t.subtasks.map((s) => {
+          if (s.detail?.trim()) return s;
+          const incomingDetail = incomingSubDetailByKey.get(`${t.id}:${s.id}`);
+          if (!incomingDetail) return s;
+          taskChanged = true;
+          subDetailFilled = true;
+          return { ...s, detail: incomingDetail };
+        });
+        return taskChanged ? { ...t, subtasks } : t;
+      });
+
       const existingTaskIds = new Set(data.tasks.map((t) => t.id));
       const addedTasks = checked.data.tasks.filter(
         (t) => !existingTaskIds.has(t.id) && validLineIds.has(t.lineId),
       );
-      if (!bgFilled && addedLines.length === 0 && addedTasks.length === 0) {
+      if (
+        !bgFilled &&
+        !subDetailFilled &&
+        addedLines.length === 0 &&
+        addedTasks.length === 0
+      ) {
         return { next: data, changed: false };
       }
       return {
         next: {
           version: 1,
           lines: mergedLines,
-          tasks: [...data.tasks, ...addedTasks],
+          tasks: [...updatedExistingTasks, ...addedTasks],
         },
         changed: true,
       };

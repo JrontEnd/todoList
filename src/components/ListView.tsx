@@ -30,6 +30,7 @@ import { AgentStatusPill, TaskAgentBadge } from "./AgentStatusBadge";
 import {
   ColorDot,
   GripVerticalIcon,
+  NoteIcon,
   SubtaskCheck,
   SubtaskText,
   TrashIcon,
@@ -41,6 +42,7 @@ interface Props {
   onSelect: (id: string) => void;
   onDeleteTask?: (task: TaskModel) => void;
   onDeleteSubtask?: (task: TaskModel, subtask: Subtask) => void;
+  onEditSubtaskDetail?: (task: TaskModel, subtask: Subtask) => void;
   dispatchesByTask?: Map<string, AgentDispatchRecord[]>;
   dispatchesBySubtask?: Map<string, AgentDispatchRecord[]>;
   nowMs?: number;
@@ -57,6 +59,7 @@ export function ListView({
   onSelect,
   onDeleteTask,
   onDeleteSubtask,
+  onEditSubtaskDetail,
   dispatchesByTask,
   dispatchesBySubtask,
   nowMs,
@@ -151,12 +154,12 @@ export function ListView({
       <table className="w-full min-w-[760px] border-separate border-spacing-0 text-[13px]">
         <thead>
           <tr>
-            <th scope="col" className={`${th} w-[42%]`}>任务 / 子任务</th>
+            <th scope="col" className={`${th} w-[40%]`}>任务 / 子任务</th>
             <th scope="col" className={`${th} w-[15%]`}>工作线</th>
             <th scope="col" className={`${th} w-[11%]`}>负责人</th>
             <th scope="col" className={`${th} w-[11%]`}>截止</th>
             <th scope="col" className={`${th} w-[15%]`}>进度</th>
-            <th scope="col" className={`${th} w-[6%] text-right`}>操作</th>
+            <th scope="col" className={`${th} w-[8%] text-right`}>操作</th>
           </tr>
         </thead>
         <tbody
@@ -598,61 +601,97 @@ export function ListView({
                       >
                         <td className={td}>
                           <div
-                            className={`flex flex-wrap items-center gap-2 ${
+                            className={`flex flex-col gap-1 ${
                               canReorderSubs ? "pl-3" : "pl-9"
                             }`}
                           >
-                            {canReorderSubs && (
-                              <span
-                                ref={(el) => {
-                                  if (el) handleRefs.current.set(subKey, el);
-                                  else handleRefs.current.delete(subKey);
-                                }}
-                                role="button"
-                                tabIndex={0}
-                                data-drag-handle="true"
-                                aria-label={`拖动调整子任务「${s.title}」顺序，或按上下方向键移动`}
-                                title="拖动调换顺序（聚焦后也可用 ↑ / ↓ 键移动）"
-                                onKeyDown={(e) => {
-                                  if (e.key === "ArrowUp" && subIndex > 0) {
-                                    e.preventDefault();
-                                    moveSubtaskByKeyboard(
-                                      t.id,
-                                      s.id,
-                                      subIndex - 1,
-                                    );
-                                  } else if (
-                                    e.key === "ArrowDown" &&
-                                    subIndex < t.subtasks.length - 1
-                                  ) {
-                                    e.preventDefault();
-                                    moveSubtaskByKeyboard(
-                                      t.id,
-                                      s.id,
-                                      subIndex + 1,
-                                    );
-                                  }
-                                }}
-                                className="inline-flex h-6 w-4 flex-none cursor-grab items-center justify-center rounded text-faint opacity-45 transition-all group-hover:opacity-100 hover:bg-edge-soft hover:text-ink-2 focus-visible:opacity-100 focus-visible:outline-2 focus-visible:outline-accent active:cursor-grabbing"
-                              >
-                                <GripVerticalIcon size={13} />
-                              </span>
-                            )}
-                            <SubtaskCheck
-                              done={s.done}
-                              color={t.color}
-                              title={s.title}
-                              onToggle={() => plannerActions.toggleSubtask(t.id, s.id)}
-                            />
-                            <SubtaskText done={s.done}>{s.title}</SubtaskText>
-                            {subPrimary && (
-                              <AgentStatusPill
-                                record={subPrimary}
-                                compact
-                                nowMs={nowMs}
-                                onFocus={onFocusAgent}
-                                focusing={focusingAgentId === subPrimary.id}
+                            <div className="flex flex-wrap items-center gap-2">
+                              {canReorderSubs && (
+                                <span
+                                  ref={(el) => {
+                                    if (el) handleRefs.current.set(subKey, el);
+                                    else handleRefs.current.delete(subKey);
+                                  }}
+                                  role="button"
+                                  tabIndex={0}
+                                  data-drag-handle="true"
+                                  aria-label={`拖动调整子任务「${s.title}」顺序，或按上下方向键移动`}
+                                  title="拖动调换顺序（聚焦后也可用 ↑ / ↓ 键移动）"
+                                  onKeyDown={(e) => {
+                                    if (e.key === "ArrowUp" && subIndex > 0) {
+                                      e.preventDefault();
+                                      moveSubtaskByKeyboard(
+                                        t.id,
+                                        s.id,
+                                        subIndex - 1,
+                                      );
+                                    } else if (
+                                      e.key === "ArrowDown" &&
+                                      subIndex < t.subtasks.length - 1
+                                    ) {
+                                      e.preventDefault();
+                                      moveSubtaskByKeyboard(
+                                        t.id,
+                                        s.id,
+                                        subIndex + 1,
+                                      );
+                                    }
+                                  }}
+                                  className="inline-flex h-6 w-4 flex-none cursor-grab items-center justify-center rounded text-faint opacity-45 transition-all group-hover:opacity-100 hover:bg-edge-soft hover:text-ink-2 focus-visible:opacity-100 focus-visible:outline-2 focus-visible:outline-accent active:cursor-grabbing"
+                                >
+                                  <GripVerticalIcon size={13} />
+                                </span>
+                              )}
+                              <SubtaskCheck
+                                done={s.done}
+                                color={t.color}
+                                title={s.title}
+                                onToggle={() => plannerActions.toggleSubtask(t.id, s.id)}
                               />
+                              <SubtaskText done={s.done}>{s.title}</SubtaskText>
+                              {s.detail && onEditSubtaskDetail && (
+                                <button
+                                  type="button"
+                                  draggable={false}
+                                  onClick={() => onEditSubtaskDetail(t, s)}
+                                  title={`${s.detail}\n点击编辑任务详情`}
+                                  className="inline-flex items-center gap-1 rounded-md border border-accent/25 bg-[#EEF3FF] px-1.5 py-0.5 text-[11px] font-medium text-accent transition-colors hover:bg-[#DFE9FF]"
+                                >
+                                  <NoteIcon size={11} />
+                                  <span>详情</span>
+                                </button>
+                              )}
+                              {subPrimary && (
+                                <AgentStatusPill
+                                  record={subPrimary}
+                                  compact
+                                  nowMs={nowMs}
+                                  onFocus={onFocusAgent}
+                                  focusing={focusingAgentId === subPrimary.id}
+                                />
+                              )}
+                            </div>
+                            {s.detail && (
+                              <div className={canReorderSubs ? "pl-14" : "pl-8"}>
+                                {onEditSubtaskDetail ? (
+                                  <button
+                                    type="button"
+                                    draggable={false}
+                                    onClick={() => onEditSubtaskDetail(t, s)}
+                                    title={`${s.detail}\n点击编辑任务详情`}
+                                    className="max-w-full truncate text-left text-[11px] text-muted transition-colors hover:text-ink"
+                                  >
+                                    {s.detail.replace(/\s+/g, " ")}
+                                  </button>
+                                ) : (
+                                  <div
+                                    title={s.detail}
+                                    className="max-w-full truncate text-[11px] text-muted"
+                                  >
+                                    {s.detail.replace(/\s+/g, " ")}
+                                  </div>
+                                )}
+                              </div>
                             )}
                           </div>
                         </td>
@@ -663,18 +702,44 @@ export function ListView({
                           {s.done ? "完成" : "待办"}
                         </td>
                         <td className={`${td} text-right`}>
-                          {onDeleteSubtask && (
-                            <button
-                              type="button"
-                              draggable={false}
-                              aria-label={`删除子任务「${s.title}」`}
-                              title="删除子任务"
-                              onClick={() => onDeleteSubtask(t, s)}
-                              className="inline-flex size-7 items-center justify-center rounded-md text-faint opacity-45 transition-all group-hover:opacity-100 group-focus-within:opacity-100 hover:bg-[#FDECEC] hover:text-[#B42318] focus-visible:opacity-100"
-                            >
-                              <TrashIcon size={13} />
-                            </button>
-                          )}
+                          <div className="inline-flex items-center justify-end gap-0.5">
+                            {onEditSubtaskDetail && (
+                              <button
+                                type="button"
+                                draggable={false}
+                                aria-label={
+                                  s.detail
+                                    ? `编辑子任务「${s.title}」的任务详情`
+                                    : `为子任务「${s.title}」编写任务详情`
+                                }
+                                title={
+                                  s.detail
+                                    ? "查看/编辑任务详情"
+                                    : "提前编写任务详情"
+                                }
+                                onClick={() => onEditSubtaskDetail(t, s)}
+                                className={`inline-flex size-7 items-center justify-center rounded-md transition-all focus-visible:opacity-100 ${
+                                  s.detail
+                                    ? "text-accent opacity-85 hover:bg-[#EEF3FF] group-hover:opacity-100"
+                                    : "text-faint opacity-45 hover:bg-panel hover:text-ink group-hover:opacity-100 group-focus-within:opacity-100"
+                                }`}
+                              >
+                                <NoteIcon size={13} />
+                              </button>
+                            )}
+                            {onDeleteSubtask && (
+                              <button
+                                type="button"
+                                draggable={false}
+                                aria-label={`删除子任务「${s.title}」`}
+                                title="删除子任务"
+                                onClick={() => onDeleteSubtask(t, s)}
+                                className="inline-flex size-7 items-center justify-center rounded-md text-faint opacity-45 transition-all group-hover:opacity-100 group-focus-within:opacity-100 hover:bg-[#FDECEC] hover:text-[#B42318] focus-visible:opacity-100"
+                              >
+                                <TrashIcon size={13} />
+                              </button>
+                            )}
+                          </div>
                         </td>
                       </tr>
                     );

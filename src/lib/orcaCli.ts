@@ -692,15 +692,15 @@ export async function listInstalledAgents(): Promise<OrcaAgentOption[]> {
   return FALLBACK_AGENTS;
 }
 
-function appendProjectBackground(lines: string[], background?: string) {
-  const trimmed = background?.trim();
+function appendMultilineField(lines: string[], label: string, value?: string) {
+  const trimmed = value?.trim();
   if (!trimmed) return;
-  const bgLines = trimmed.split(/\r?\n/);
-  if (bgLines.length === 1) {
-    lines.push(`- 项目背景：${bgLines[0]}`);
+  const rows = trimmed.split(/\r?\n/);
+  if (rows.length === 1) {
+    lines.push(`- ${label}：${rows[0]}`);
   } else {
-    lines.push(`- 项目背景：`);
-    for (const row of bgLines) {
+    lines.push(`- ${label}：`);
+    for (const row of rows) {
       lines.push(row ? `  ${row}` : "");
     }
   }
@@ -719,11 +719,12 @@ export function buildAgentPrompt(
       `- 所属父任务：${task.title}`,
       `- 所属工作线：${task.lineName}`,
     ];
-    appendProjectBackground(lines, task.lineBackground);
+    appendMultilineField(lines, "项目背景", task.lineBackground);
     lines.push(
       `- 父任务进度：${STATUS_LABEL[task.status]}（${task.doneCount}/${task.total} 子任务，${task.pct}%）`,
       `- 计划时间：${task.start} 至 ${task.end}`,
     );
+    appendMultilineField(lines, "任务详情", subtask.detail);
     if (task.subtasks.length > 1) {
       lines.push(`- 完整子任务上下文：`);
       for (const s of task.subtasks) {
@@ -744,7 +745,7 @@ export function buildAgentPrompt(
     `- 任务标题：${task.title}`,
     `- 所属工作线：${task.lineName}`,
   ];
-  appendProjectBackground(lines, task.lineBackground);
+  appendMultilineField(lines, "项目背景", task.lineBackground);
   lines.push(
     `- 当前状态：${STATUS_LABEL[task.status]}（进度 ${task.pct}%）`,
     `- 计划时间：${task.start} 至 ${task.end}`,
@@ -753,6 +754,18 @@ export function buildAgentPrompt(
     lines.push(`- 子任务清单：`);
     for (const sub of task.subtasks) {
       lines.push(`  - [${sub.done ? "x" : " "}] ${sub.title}`);
+      const subDetail = !sub.done ? sub.detail?.trim() : "";
+      if (subDetail) {
+        const detailRows = subDetail.split(/\r?\n/);
+        if (detailRows.length === 1) {
+          lines.push(`    - 详情：${detailRows[0]}`);
+        } else {
+          lines.push(`    - 详情：`);
+          for (const row of detailRows) {
+            lines.push(row ? `      ${row}` : "");
+          }
+        }
+      }
     }
   }
   if (extra) lines.push(`- 补充要求：${extra}`);
