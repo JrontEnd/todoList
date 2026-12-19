@@ -638,6 +638,14 @@ test('creates a new worktree & custom branch from main even when main already ha
   assert.ok(createCall.args.includes('--no-parent'))
   assert.ok(createCall.args.includes('--activate'))
 
+  const chatRenameCall = cliCalls.find(
+    (c) => c.args[0] === 'chat' && c.args[1] === 'rename'
+  )
+  assert.ok(chatRenameCall)
+  assert.ok(chatRenameCall.args.includes('--session'))
+  assert.ok(chatRenameCall.args.includes('chat-101'))
+  assert.ok(chatRenameCall.args.includes('--name=修复派发agent不能创建新分支的问题'))
+
   // Saved prefs retain the base branch and branchMode, not the one-off created branch name.
   const wsMeta = await worker.request('planner.workspaces')
   assert.equal(wsMeta.prefs.branchMode, 'new')
@@ -906,6 +914,173 @@ test('shares agent-dispatches.json with web app, matches agent.status.changed by
   assert.equal(chatFocus.method, 'worktree')
   assert.ok(cliCalls.some((c) => c.args[0] === 'terminal' && c.args[1] === 'switch'))
   assert.ok(cliCalls.some((c) => c.args[0] === 'worktree' && c.args[1] === 'activate'))
+
+  assert.deepEqual(worker.refusals, [])
+  await worker.deactivate()
+})
+
+test('automatically sets Orca terminal and chat titles to the dispatched main task or subtask title', async () => {
+  const { filePath } = await makeTempFile()
+  const projDir = await fs.mkdtemp(path.join(os.tmpdir(), 'todolist-title-proj-'))
+  tmpDirs.push(projDir)
+
+  let launchSeq = 0
+  let failNextRename = false
+  const cliCalls: Array<{ command: string; args: string[] }> = []
+  setCliRunnerForTests(async (command, args) => {
+    cliCalls.push({ command, args })
+    if (command === 'git') throw new Error('not git')
+    if (args[0] === 'agent' && args[1] === 'launch') {
+      launchSeq += 1
+      if (launchSeq === 1) {
+        return {
+          stdout: JSON.stringify({
+            ok: true,
+            result: { outcome: { kind: 'terminal', handle: 'term_main_1' } }
+          }),
+          stderr: ''
+        }
+      }
+      if (launchSeq === 2) {
+        return {
+          stdout: JSON.stringify({
+            ok: true,
+            result: { outcome: { kind: 'terminal', handle: 'term_sub_2' } }
+          }),
+          stderr: ''
+        }
+      }
+      if (launchSeq === 3) {
+        return {
+          stdout: JSON.stringify({
+            ok: true,
+            result: {
+              outcome: {
+                kind: 'structured',
+                handle: 'structured-agent-session-abc12345-def6-7890-abcd-ef1234567890'
+              }
+            }
+          }),
+          stderr: ''
+        }
+      }
+      return {
+        stdout: JSON.stringify({
+          ok: true,
+          result: { outcome: { kind: 'terminal', handle: 'term_fail_rename_4' } }
+        }),
+        stderr: ''
+      }
+    }
+    if ((args[0] === 'terminal' || args[0] === 'chat') && args[1] === 'rename') {
+      if (failNextRename) {
+        throw new Error('simulated rename failure')
+      }
+      return { stdout: JSON.stringify({ ok: true, result: { applied: true } }), stderr: '' }
+    }
+    return { stdout: JSON.stringify({ ok: true, result: {} }), stderr: '' }
+  })
+
+  const host = mockHost({
+    settings: { dataFilePath: filePath },
+    results: {
+      'statusBar.update': { ok: true },
+      'workspace.list': {
+        workspaces: [
+          {
+            id: `folder-title::${projDir}`,
+            kind: 'folder',
+            name: 'todoList',
+            project: 'todoList',
+            projectId: 'p-title',
+            path: projDir,
+            branch: null,
+            hostId: 'local'
+          }
+        ],
+        truncated: false
+      }
+    }
+  })
+
+  const worker = await mountWorker(main, { host })
+  await worker.request('planner.mutate', {
+    op: { op: 'addLine', id: 'l1', name: 'TODOList', lead: '我' }
+  })
+  await worker.request('planner.mutate', {
+    op: {
+      op: 'addTask',
+      id: 't1',
+      lineId: 'l1',
+      title: '打通 todo 和 orca',
+      owner: '我',
+      start: '2026-12-17',
+      end: '2026-12-24'
+    }
+  })
+  await worker.request('planner.mutate', {
+    op: { op: 'addSubtask', id: 's1', taskId: 't1', title: '设置关联 agent 任务标题' }
+  })
+  await worker.request('planner.mutate', {
+    op: { op: 'addSubtask', id: 's2', taskId: 't1', title: '--flag 风格标题' }
+  })
+
+  // 1. Main task in terminal mode -> terminal rename with main task title.
+  await worker.request('planner.dispatch', {
+    taskId: 't1',
+    projectPath: projDir,
+    agent: 'antigravity',
+    surface: 'terminal',
+    focus: true
+  })
+  const mainRename = cliCalls.find(
+    (c) => c.args[0] === 'terminal' && c.args[1] === 'rename' && c.args.includes('term_main_1')
+  )
+  assert.ok(mainRename)
+  assert.ok(mainRename.args.includes('--title=打通 todo 和 orca'))
+
+  // 2. Subtask in terminal mode -> terminal rename with subtask title.
+  await worker.request('planner.dispatch', {
+    taskId: 't1',
+    subId: 's1',
+    projectPath: projDir,
+    agent: 'antigravity',
+    surface: 'terminal',
+    focus: true
+  })
+  const subTerminalRename = cliCalls.find(
+    (c) => c.args[0] === 'terminal' && c.args[1] === 'rename' && c.args.includes('term_sub_2')
+  )
+  assert.ok(subTerminalRename)
+  assert.ok(subTerminalRename.args.includes('--title=设置关联 agent 任务标题'))
+
+  // 3. Subtask in chat mode with structured-agent-session-* handle and `--` title -> chat rename with bare UUID and `--name=...`.
+  const chatRes = await worker.request('planner.dispatch', {
+    taskId: 't1',
+    subId: 's2',
+    projectPath: projDir,
+    agent: 'antigravity',
+    surface: 'chat',
+    focus: true
+  })
+  assert.equal(chatRes.dispatch.orcaSessionId, 'abc12345-def6-7890-abcd-ef1234567890')
+  const chatRename = cliCalls.find((c) => c.args[0] === 'chat' && c.args[1] === 'rename')
+  assert.ok(chatRename)
+  assert.ok(chatRename.args.includes('--session'))
+  assert.ok(chatRename.args.includes('abc12345-def6-7890-abcd-ef1234567890'))
+  assert.ok(chatRename.args.includes('--name=--flag 风格标题'))
+
+  // 4. Best-effort: rename failure never fails the dispatch itself.
+  failNextRename = true
+  const fallbackRes = await worker.request('planner.dispatch', {
+    taskId: 't1',
+    subId: 's1',
+    projectPath: projDir,
+    agent: 'antigravity',
+    surface: 'terminal',
+    focus: true
+  })
+  assert.equal(fallbackRes.terminalId, 'term_fail_rename_4')
 
   assert.deepEqual(worker.refusals, [])
   await worker.deactivate()

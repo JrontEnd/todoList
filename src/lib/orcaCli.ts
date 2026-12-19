@@ -4,6 +4,9 @@ import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
 import {
+  buildOrcaRenameArgs,
+  extractOrcaSessionId,
+  formatAgentTaskTitle,
   normalizeAgentState,
   reconcileAgentDispatches,
   stripSessionPrefix,
@@ -689,15 +692,15 @@ export async function listInstalledAgents(): Promise<OrcaAgentOption[]> {
   return FALLBACK_AGENTS;
 }
 
-function appendProjectBackground(lines: string[], background?: string) {
-  const trimmed = background?.trim();
+function appendMultilineField(lines: string[], label: string, value?: string) {
+  const trimmed = value?.trim();
   if (!trimmed) return;
-  const bgLines = trimmed.split(/\r?\n/);
-  if (bgLines.length === 1) {
-    lines.push(`- 项目背景：${bgLines[0]}`);
+  const rows = trimmed.split(/\r?\n/);
+  if (rows.length === 1) {
+    lines.push(`- ${label}：${rows[0]}`);
   } else {
-    lines.push(`- 项目背景：`);
-    for (const row of bgLines) {
+    lines.push(`- ${label}：`);
+    for (const row of rows) {
       lines.push(row ? `  ${row}` : "");
     }
   }
@@ -716,11 +719,12 @@ export function buildAgentPrompt(
       `- 所属父任务：${task.title}`,
       `- 所属工作线：${task.lineName}`,
     ];
-    appendProjectBackground(lines, task.lineBackground);
+    appendMultilineField(lines, "项目背景", task.lineBackground);
     lines.push(
       `- 父任务进度：${STATUS_LABEL[task.status]}（${task.doneCount}/${task.total} 子任务，${task.pct}%）`,
       `- 计划时间：${task.start} 至 ${task.end}`,
     );
+    appendMultilineField(lines, "任务详情", subtask.detail);
     if (task.subtasks.length > 1) {
       lines.push(`- 完整子任务上下文：`);
       for (const s of task.subtasks) {
@@ -741,7 +745,7 @@ export function buildAgentPrompt(
     `- 任务标题：${task.title}`,
     `- 所属工作线：${task.lineName}`,
   ];
-  appendProjectBackground(lines, task.lineBackground);
+  appendMultilineField(lines, "项目背景", task.lineBackground);
   lines.push(
     `- 当前状态：${STATUS_LABEL[task.status]}（进度 ${task.pct}%）`,
     `- 计划时间：${task.start} 至 ${task.end}`,
@@ -750,6 +754,18 @@ export function buildAgentPrompt(
     lines.push(`- 子任务清单：`);
     for (const sub of task.subtasks) {
       lines.push(`  - [${sub.done ? "x" : " "}] ${sub.title}`);
+      const subDetail = !sub.done ? sub.detail?.trim() : "";
+      if (subDetail) {
+        const detailRows = subDetail.split(/\r?\n/);
+        if (detailRows.length === 1) {
+          lines.push(`    - 详情：${detailRows[0]}`);
+        } else {
+          lines.push(`    - 详情：`);
+          for (const row of detailRows) {
+            lines.push(row ? `      ${row}` : "");
+          }
+        }
+      }
     }
   }
   if (extra) lines.push(`- 补充要求：${extra}`);
@@ -1140,7 +1156,7 @@ export async function dispatchTaskToOrca(input: WebDispatchRequest) {
 
   const launch = (result.launch ?? result) as Record<string, unknown>;
   const outcome = (launch.outcome ?? result.outcome) as
-    | { kind?: string; handle?: string }
+    | { kind?: string; handle?: string; sessionId?: string }
     | undefined;
 
   const rawHandle =
@@ -1149,25 +1165,38 @@ export async function dispatchTaskToOrca(input: WebDispatchRequest) {
     (typeof result.agentTerminalHandle === "string" &&
       result.agentTerminalHandle.trim()) ||
     (typeof result.orcaSessionId === "string" && result.orcaSessionId.trim()) ||
+    (typeof launch.orcaSessionId === "string" && launch.orcaSessionId.trim()) ||
+    (typeof result.sessionId === "string" && result.sessionId.trim()) ||
+    (typeof launch.sessionId === "string" && launch.sessionId.trim()) ||
+    (typeof outcome?.sessionId === "string" && outcome.sessionId.trim()) ||
     "";
   const effectiveHandle = rawHandle || `dispatch-${Date.now()}`;
-  const orcaSessionId = stripSessionPrefix(
-    (typeof result.orcaSessionId === "string" && result.orcaSessionId) ||
-      (typeof launch.orcaSessionId === "string" && launch.orcaSessionId) ||
-      (effectiveHandle.startsWith("orca_session_id:")
-        ? effectiveHandle
-        : undefined),
-  );
   const outcomeKind =
     typeof outcome?.kind === "string" ? outcome.kind.toLowerCase() : "";
   const effectiveSurface: LaunchSurface =
     outcomeKind.includes("chat") ||
     outcomeKind.includes("structured") ||
-    effectiveHandle.startsWith("orca_session_id:")
+    effectiveHandle.startsWith("orca_session_id:") ||
+    effectiveHandle.startsWith("structured-agent-session-")
       ? "chat"
-      : surfaceFallbackNote
+      : outcomeKind.includes("terminal") ||
+          effectiveHandle.startsWith("term_") ||
+          surfaceFallbackNote
         ? "terminal"
         : (input.surface ?? "terminal");
+  const orcaSessionId =
+    stripSessionPrefix(
+      (typeof result.orcaSessionId === "string" && result.orcaSessionId) ||
+        (typeof launch.orcaSessionId === "string" && launch.orcaSessionId) ||
+        (typeof result.sessionId === "string" && result.sessionId) ||
+        (typeof launch.sessionId === "string" && launch.sessionId) ||
+        (typeof outcome?.sessionId === "string" && outcome.sessionId) ||
+        undefined,
+    ) ??
+    extractOrcaSessionId(effectiveHandle) ??
+    (effectiveSurface === "chat" && rawHandle && !rawHandle.startsWith("term_")
+      ? stripSessionPrefix(rawHandle)
+      : undefined);
   const resolvedWorktreeId =
     (typeof createdWorktree?.id === "string" && createdWorktree.id.trim()) ||
     (typeof result.worktreeId === "string" && result.worktreeId.trim()) ||
@@ -1183,6 +1212,8 @@ export async function dispatchTaskToOrca(input: WebDispatchRequest) {
     matchedProject?.name ||
     path.basename(launchedPath) ||
     launchedPath;
+
+  const agentTitle = formatAgentTaskTitle(task.title, subtask?.title);
 
   const now = Date.now();
   const dispatchRecord: AgentDispatchRecord = {
@@ -1208,9 +1239,22 @@ export async function dispatchTaskToOrca(input: WebDispatchRequest) {
     updatedAt: now,
   };
 
-  await recordAgentDispatch(dispatchRecord).catch(() => {
-    // Best-effort persistence: never fail an already launched Orca agent.
-  });
+  const [titleApplied] = await Promise.all([
+    agentTitle
+      ? setOrcaAgentTitle({
+          handle: rawHandle,
+          orcaSessionId,
+          surface: effectiveSurface,
+          title: agentTitle,
+          worktreeSelector: resolvedWorktreeId
+            ? formatSelectorForWorktree(resolvedWorktreeId)
+            : `path:${launchedPath}`,
+        })
+      : Promise.resolve(false),
+    recordAgentDispatch(dispatchRecord).catch(() => {
+      // Best-effort persistence: never fail an already launched Orca agent.
+    }),
+  ]);
   cachedLiveAgents = null;
 
   return {
@@ -1221,10 +1265,73 @@ export async function dispatchTaskToOrca(input: WebDispatchRequest) {
     agent,
     effort: resolved.displayEffort || null,
     model: resolved.displayModel || null,
+    title: agentTitle || null,
+    titleApplied,
     note: surfaceFallbackNote || null,
     dispatch: dispatchRecord,
     store: updatedStore,
   };
+}
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+export async function setOrcaAgentTitle(input: {
+  handle?: string | null;
+  orcaSessionId?: string | null;
+  surface?: LaunchSurface;
+  title: string;
+  worktreeSelector?: string;
+}): Promise<boolean> {
+  const cleanTitle = input.title.replace(/\s+/g, " ").trim();
+  if (!cleanTitle) return false;
+
+  let command = buildOrcaRenameArgs({
+    handle: input.handle,
+    orcaSessionId: input.orcaSessionId,
+    surface: input.surface,
+    title: cleanTitle,
+  });
+
+  if (!command && input.surface !== "chat") {
+    const sid =
+      stripSessionPrefix(input.orcaSessionId) ??
+      extractOrcaSessionId(input.handle);
+    if (sid) {
+      const resolved = await resolveTerminalHandleFromOrca({
+        orcaSessionId: sid,
+        worktreeSelector: input.worktreeSelector,
+      }).catch(() => null);
+      if (resolved?.handle?.startsWith("term_")) {
+        command = buildOrcaRenameArgs({
+          handle: resolved.handle,
+          surface: "terminal",
+          title: cleanTitle,
+        });
+      } else if (resolved?.kind === "chat") {
+        command = buildOrcaRenameArgs({
+          orcaSessionId: sid,
+          surface: "chat",
+          title: cleanTitle,
+        });
+      }
+    }
+  }
+
+  if (!command) return false;
+
+  const retryDelays = command.kind === "chat" ? [0, 350, 700] : [0, 300];
+  for (const delay of retryDelays) {
+    if (delay > 0) await sleep(delay);
+    try {
+      await runOrcaJson(command.args, 8_000);
+      return true;
+    } catch {
+      // Retry briefly in case the newly launched tab/session is still initializing.
+    }
+  }
+  return false;
 }
 
 interface RawPsAgent {
@@ -1295,10 +1402,12 @@ async function fetchLiveOrcaAgentsUncached(): Promise<LiveOrcaAgentsResult> {
           typeof a.address === "string" && a.address.trim()
             ? a.address.trim()
             : "";
-        const orcaSessionId = stripSessionPrefix(
-          (typeof a.orcaSessionId === "string" && a.orcaSessionId) ||
-            (address.startsWith("orca_session_id:") ? address : undefined),
-        );
+        const orcaSessionId =
+          stripSessionPrefix(
+            typeof a.orcaSessionId === "string" ? a.orcaSessionId : undefined,
+          ) ??
+          extractOrcaSessionId(address) ??
+          extractOrcaSessionId(typeof a.paneKey === "string" ? a.paneKey : undefined);
         const paneKey =
           typeof a.paneKey === "string" && a.paneKey.trim()
             ? a.paneKey.trim()
@@ -1307,6 +1416,7 @@ async function fetchLiveOrcaAgentsUncached(): Promise<LiveOrcaAgentsResult> {
 
         const surface: LaunchSurface =
           address.startsWith("orca_session_id:") ||
+          address.startsWith("structured-agent-session-") ||
           paneKey?.startsWith("structured-agent-session-")
             ? "chat"
             : "terminal";
@@ -1453,43 +1563,435 @@ function formatSelectorForWorktree(wtId: string): string {
   return wtId;
 }
 
-export async function focusOrcaAgent(input: {
-  handle?: string;
-  worktreeId?: string;
-  projectPath?: string;
-  surface?: LaunchSurface;
-}): Promise<{ ok: true; method: "terminal" | "worktree" }> {
-  const handle = input.handle?.trim() ?? "";
-  if (handle.startsWith("term_")) {
+const LINUX_RAISE_ORCA_X11_SCRIPT = `
+import ctypes, sys
+
+x11 = ctypes.CDLL("libX11.so.6")
+x11.XOpenDisplay.argtypes = [ctypes.c_char_p]
+x11.XOpenDisplay.restype = ctypes.c_void_p
+x11.XDefaultRootWindow.argtypes = [ctypes.c_void_p]
+x11.XDefaultRootWindow.restype = ctypes.c_ulong
+x11.XInternAtom.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_int]
+x11.XInternAtom.restype = ctypes.c_ulong
+x11.XGetWindowProperty.argtypes = [
+    ctypes.c_void_p, ctypes.c_ulong, ctypes.c_ulong,
+    ctypes.c_long, ctypes.c_long, ctypes.c_int, ctypes.c_ulong,
+    ctypes.POINTER(ctypes.c_ulong), ctypes.POINTER(ctypes.c_int),
+    ctypes.POINTER(ctypes.c_ulong), ctypes.POINTER(ctypes.c_ulong),
+    ctypes.POINTER(ctypes.c_void_p),
+]
+x11.XGetWindowProperty.restype = ctypes.c_int
+x11.XSendEvent.argtypes = [
+    ctypes.c_void_p, ctypes.c_ulong, ctypes.c_int, ctypes.c_long, ctypes.c_void_p
+]
+x11.XSendEvent.restype = ctypes.c_int
+x11.XMapRaised.argtypes = [ctypes.c_void_p, ctypes.c_ulong]
+x11.XMapRaised.restype = ctypes.c_int
+x11.XSync.argtypes = [ctypes.c_void_p, ctypes.c_int]
+x11.XSync.restype = ctypes.c_int
+x11.XFree.argtypes = [ctypes.c_void_p]
+x11.XCloseDisplay.argtypes = [ctypes.c_void_p]
+
+class XClientMessageEvent(ctypes.Structure):
+    _fields_ = [
+        ("type", ctypes.c_int),
+        ("serial", ctypes.c_ulong),
+        ("send_event", ctypes.c_int),
+        ("display", ctypes.c_void_p),
+        ("window", ctypes.c_ulong),
+        ("message_type", ctypes.c_ulong),
+        ("format", ctypes.c_int),
+        ("data", ctypes.c_long * 5),
+        ("_pad", ctypes.c_long * 16),
+    ]
+
+dpy = x11.XOpenDisplay(None)
+if not dpy:
+    sys.exit(2)
+
+try:
+    root = x11.XDefaultRootWindow(dpy)
+    a_client_list = x11.XInternAtom(dpy, b"_NET_CLIENT_LIST_STACKING", 0)
+    a_client_list_fallback = x11.XInternAtom(dpy, b"_NET_CLIENT_LIST", 0)
+    a_wm_class = x11.XInternAtom(dpy, b"WM_CLASS", 0)
+    a_active = x11.XInternAtom(dpy, b"_NET_ACTIVE_WINDOW", 0)
+    a_wm_desktop = x11.XInternAtom(dpy, b"_NET_WM_DESKTOP", 0)
+    a_cur_desktop = x11.XInternAtom(dpy, b"_NET_CURRENT_DESKTOP", 0)
+
+    def get_prop(win, atom, max_len=4096):
+        actual_type = ctypes.c_ulong()
+        actual_fmt = ctypes.c_int()
+        nitems = ctypes.c_ulong()
+        bytes_after = ctypes.c_ulong()
+        prop = ctypes.c_void_p()
+        rc = x11.XGetWindowProperty(
+            dpy, win, atom, 0, max_len, 0, 0,
+            ctypes.byref(actual_type), ctypes.byref(actual_fmt),
+            ctypes.byref(nitems), ctypes.byref(bytes_after), ctypes.byref(prop)
+        )
+        if rc != 0 or not prop.value:
+            return None
+        try:
+            if actual_fmt.value == 32:
+                return list((ctypes.c_ulong * nitems.value).from_address(prop.value))
+            if actual_fmt.value == 8:
+                return ctypes.string_at(prop.value, nitems.value)
+            return None
+        finally:
+            x11.XFree(prop)
+
+    wins = get_prop(root, a_client_list) or get_prop(root, a_client_list_fallback) or []
+    target = None
+    for w in reversed(wins):
+        cls_raw = get_prop(w, a_wm_class, 256)
+        if not isinstance(cls_raw, bytes):
+            continue
+        parts = [p.decode("utf-8", "ignore").lower() for p in cls_raw.split(b"\\x00") if p]
+        if any(p in ("orca", "orca-ide") for p in parts):
+            target = w
+            break
+
+    if not target:
+        sys.exit(3)
+
+    mask = (1 << 20) | (1 << 19)  # SubstructureRedirectMask | SubstructureNotifyMask
+    cur_desk = get_prop(root, a_cur_desktop, 1)
+    win_desk = get_prop(target, a_wm_desktop, 1)
+    if (
+        isinstance(cur_desk, list) and cur_desk and
+        isinstance(win_desk, list) and win_desk and
+        win_desk[0] != 0xFFFFFFFF and win_desk[0] != cur_desk[0]
+    ):
+        desk_ev = XClientMessageEvent()
+        desk_ev.type = 33
+        desk_ev.window = root
+        desk_ev.message_type = a_cur_desktop
+        desk_ev.format = 32
+        desk_ev.data[0] = win_desk[0]
+        desk_ev.data[1] = 0
+        x11.XSendEvent(dpy, root, 0, mask, ctypes.byref(desk_ev))
+
+    active_prop = get_prop(root, a_active, 1)
+    active_win = active_prop[0] if isinstance(active_prop, list) and active_prop else 0
+
+    ev = XClientMessageEvent()
+    ev.type = 33  # ClientMessage
+    ev.window = target
+    ev.message_type = a_active
+    ev.format = 32
+    ev.data[0] = 2  # source indication: pager/taskbar (avoids focus-stealing block)
+    ev.data[1] = 0  # CurrentTime
+    ev.data[2] = active_win
+    x11.XSendEvent(dpy, root, 0, mask, ctypes.byref(ev))
+    x11.XMapRaised(dpy, target)
+    x11.XSync(dpy, 0)
+    print("RAISED")
+finally:
+    x11.XCloseDisplay(dpy)
+`;
+
+async function resolveLinuxX11Env(): Promise<NodeJS.ProcessEnv> {
+  const env: NodeJS.ProcessEnv = { ...process.env };
+  if (!env.DISPLAY) {
+    env.DISPLAY = ":0";
+  }
+  if (!env.XAUTHORITY) {
+    const uid = typeof process.getuid === "function" ? process.getuid() : null;
+    const candidates = [
+      ...(uid !== null ? [`/run/user/${uid}/gdm/Xauthority`] : []),
+      path.join(os.homedir(), ".Xauthority"),
+    ];
+    for (const candidate of candidates) {
+      try {
+        await fs.access(candidate);
+        env.XAUTHORITY = candidate;
+        break;
+      } catch {
+        // Try next candidate.
+      }
+    }
+  }
+  return env;
+}
+
+export async function raiseOrcaDesktopWindow(): Promise<boolean> {
+  if (process.platform === "darwin") {
     try {
-      await runOrcaJson(["terminal", "switch", "--terminal", handle], 8_000);
-      return { ok: true, method: "terminal" };
+      await execFileAsync("open", ["-a", "Orca"], { timeout: 3_000 });
+      return true;
     } catch {
-      // Fallback to activating its worktree when terminal handle changed or closed.
+      return false;
     }
   }
 
+  if (process.platform === "linux") {
+    const env = await resolveLinuxX11Env();
+    for (const pyBin of ["/usr/bin/python3", "python3"]) {
+      try {
+        const { stdout } = await execFileAsync(
+          pyBin,
+          ["-c", LINUX_RAISE_ORCA_X11_SCRIPT],
+          { timeout: 3_000, env },
+        );
+        if (stdout.includes("RAISED")) {
+          return true;
+        }
+      } catch {
+        // Try next python binary or fallback.
+      }
+    }
+
+    try {
+      await execFileAsync("wmctrl", ["-x", "-a", "orca"], {
+        timeout: 2_500,
+        env,
+      });
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  return false;
+}
+
+function isTerminalPaneKey(paneKey?: string): boolean {
+  const trimmed = paneKey?.trim() ?? "";
+  return Boolean(
+    trimmed &&
+      !trimmed.startsWith("structured-agent-session-") &&
+      trimmed.includes(":"),
+  );
+}
+
+async function resolveTerminalHandleFromOrca(params: {
+  paneKey?: string;
+  orcaSessionId?: string;
+  worktreeSelector?: string;
+  excludeHandle?: string;
+}): Promise<{
+  handle?: string;
+  worktreeId?: string;
+  kind?: "chat" | "terminal";
+}> {
+  let paneKey = params.paneKey?.trim() || undefined;
+  let discoveredWorktreeId: string | undefined;
+  let discoveredKind: "chat" | "terminal" | undefined;
+
+  const cleanSid = stripSessionPrefix(params.orcaSessionId);
+  if (cleanSid && !isTerminalPaneKey(paneKey)) {
+    try {
+      const showRes = await runOrcaJson(
+        ["agent", "show", `orca_session_id:${cleanSid}`],
+        6_000,
+      );
+      const result = showRes.result as
+        | {
+            kind?: string;
+            places?: Array<{
+              kind?: string;
+              paneKey?: string;
+              worktreeId?: string;
+            }>;
+          }
+        | undefined;
+      if (result?.kind === "chat" || result?.kind === "terminal") {
+        discoveredKind = result.kind;
+      }
+      const places = result?.places ?? [];
+      const terminalPlace = places.find(
+        (p) => p.kind === "terminal" && isTerminalPaneKey(p.paneKey),
+      );
+      const primaryPlace = terminalPlace ?? places[0];
+      if (primaryPlace?.worktreeId?.trim()) {
+        discoveredWorktreeId = primaryPlace.worktreeId.trim();
+      }
+      if (primaryPlace?.kind === "chat" || primaryPlace?.kind === "terminal") {
+        discoveredKind = primaryPlace.kind;
+      }
+      if (terminalPlace?.paneKey?.trim()) {
+        paneKey = terminalPlace.paneKey.trim();
+      }
+    } catch {
+      // Ignore agent show failures; caller will fall back to worktree activate.
+    }
+  }
+
+  if (!isTerminalPaneKey(paneKey) || discoveredKind === "chat") {
+    return {
+      ...(discoveredWorktreeId ? { worktreeId: discoveredWorktreeId } : {}),
+      ...(discoveredKind ? { kind: discoveredKind } : {}),
+    };
+  }
+
+  const lookupInTerminalList = async (
+    wtSelector?: string,
+  ): Promise<string | undefined> => {
+    const args = ["terminal", "list", "--limit", "200"];
+    if (wtSelector) args.push("--worktree", wtSelector);
+    const listRes = await runOrcaJson(args, 6_000);
+    const terminals = (
+      listRes.result as
+        | {
+            terminals?: Array<{
+              handle?: string;
+              tabId?: string;
+              leafId?: string;
+            }>;
+          }
+        | undefined
+    )?.terminals;
+    for (const t of terminals ?? []) {
+      const handle = typeof t.handle === "string" ? t.handle.trim() : "";
+      const tabId = typeof t.tabId === "string" ? t.tabId.trim() : "";
+      const leafId = typeof t.leafId === "string" ? t.leafId.trim() : "";
+      if (
+        handle.startsWith("term_") &&
+        handle !== params.excludeHandle &&
+        tabId &&
+        leafId &&
+        `${tabId}:${leafId}` === paneKey
+      ) {
+        return handle;
+      }
+    }
+    return undefined;
+  };
+
+  const wtSel =
+    (discoveredWorktreeId ? formatSelectorForWorktree(discoveredWorktreeId) : undefined) ??
+    params.worktreeSelector;
+
+  try {
+    const scoped = wtSel
+      ? await lookupInTerminalList(wtSel).catch(() => undefined)
+      : undefined;
+    const handle =
+      scoped ?? (await lookupInTerminalList(undefined).catch(() => undefined));
+    return {
+      ...(handle ? { handle } : {}),
+      ...(discoveredWorktreeId ? { worktreeId: discoveredWorktreeId } : {}),
+      ...(discoveredKind ? { kind: discoveredKind } : {}),
+    };
+  } catch {
+    return {
+      ...(discoveredWorktreeId ? { worktreeId: discoveredWorktreeId } : {}),
+      ...(discoveredKind ? { kind: discoveredKind } : {}),
+    };
+  }
+}
+
+export interface FocusOrcaAgentInput {
+  handle?: string;
+  orcaSessionId?: string;
+  paneKey?: string;
+  worktreeId?: string;
+  projectPath?: string;
+  surface?: LaunchSurface;
+  raiseWindow?: boolean;
+}
+
+export interface FocusOrcaAgentResult {
+  ok: true;
+  method: "terminal" | "worktree" | "window";
+  windowRaised: boolean;
+  note?: string;
+}
+
+export async function focusOrcaAgent(
+  input: FocusOrcaAgentInput,
+): Promise<FocusOrcaAgentResult> {
+  const handle = input.handle?.trim() ?? "";
+  const paneKey = input.paneKey?.trim() ?? "";
+  const orcaSessionId =
+    stripSessionPrefix(input.orcaSessionId) ??
+    extractOrcaSessionId(handle) ??
+    extractOrcaSessionId(paneKey);
+  const shouldRaise = input.raiseWindow !== false;
+
   const wtId = input.worktreeId?.trim() ?? "";
   const projPath = input.projectPath?.trim() ?? "";
+  const initialWtSelector = wtId
+    ? formatSelectorForWorktree(wtId)
+    : projPath
+      ? `path:${path.resolve(expandHome(projPath))}`
+      : undefined;
+
+  let failedDirectHandle: string | undefined;
+  if (handle.startsWith("term_")) {
+    try {
+      await runOrcaJson(["terminal", "switch", "--terminal", handle], 8_000);
+      const windowRaised = shouldRaise ? await raiseOrcaDesktopWindow() : false;
+      return { ok: true, method: "terminal", windowRaised };
+    } catch {
+      failedDirectHandle = handle;
+      // Fallback to resolving fresh handle by paneKey/orcaSessionId or activating worktree.
+    }
+  }
+
+  let discoveredWorktreeId: string | undefined;
+  if (input.surface !== "chat") {
+    const resolved = await resolveTerminalHandleFromOrca({
+      paneKey: paneKey || undefined,
+      orcaSessionId,
+      worktreeSelector: initialWtSelector,
+      excludeHandle: failedDirectHandle,
+    });
+    discoveredWorktreeId = resolved.worktreeId;
+    if (resolved.handle) {
+      try {
+        await runOrcaJson(
+          ["terminal", "switch", "--terminal", resolved.handle],
+          8_000,
+        );
+        const windowRaised = shouldRaise ? await raiseOrcaDesktopWindow() : false;
+        return { ok: true, method: "terminal", windowRaised };
+      } catch {
+        // Fall through to worktree activation.
+      }
+    }
+  }
+
   const selectors: string[] = [];
-  if (wtId) selectors.push(formatSelectorForWorktree(wtId));
+  const pushSelector = (sel: string) => {
+    if (sel && !selectors.includes(sel)) selectors.push(sel);
+  };
+  if (discoveredWorktreeId) {
+    pushSelector(formatSelectorForWorktree(discoveredWorktreeId));
+  }
+  if (wtId) pushSelector(formatSelectorForWorktree(wtId));
   if (projPath) {
     const abs = path.resolve(expandHome(projPath));
-    const pathSel = `path:${abs}`;
-    if (!selectors.includes(pathSel)) selectors.push(pathSel);
+    pushSelector(`path:${abs}`);
   }
+  // Try Git worktree selectors before `folder:` selectors, since `worktree activate` does not support folders yet.
+  selectors.sort((a, b) => {
+    const aFolder = a.startsWith("folder:") ? 1 : 0;
+    const bFolder = b.startsWith("folder:") ? 1 : 0;
+    return aFolder - bFolder;
+  });
 
   let lastError: Error | null = null;
   for (const selector of selectors) {
     try {
       await runOrcaJson(["worktree", "activate", "--worktree", selector], 10_000);
-      return { ok: true, method: "worktree" };
+      const windowRaised = shouldRaise ? await raiseOrcaDesktopWindow() : false;
+      return { ok: true, method: "worktree", windowRaised };
     } catch (err) {
       lastError = err instanceof Error ? err : new Error(String(err));
     }
   }
 
   if (lastError && /folder/i.test(lastError.message)) {
+    const windowRaised = shouldRaise ? await raiseOrcaDesktopWindow() : false;
+    if (windowRaised) {
+      return {
+        ok: true,
+        method: "window",
+        windowRaised: true,
+        note: "已切到 Orca 窗口（普通文件夹工作区暂不支持 CLI 自动定位，请在 Orca 侧边栏点击对应目录）",
+      };
+    }
     throw new Error("普通文件夹工作区暂不支持 CLI 直接跳转，请在 Orca 侧边栏切换查看。");
   }
   throw new Error(

@@ -18,11 +18,12 @@ import {
   SUBTASK_DRAG_MIME,
 } from "@/lib/subtaskDrag";
 import { STATUS_LABEL, STATUS_ORDER, type Subtask } from "@/lib/types";
-import { AgentStatusPill, TaskAgentSection } from "./AgentStatusBadge";
+import { AgentStatusPill, canFocusDispatch } from "./AgentStatusBadge";
 import { DispatchAgentDialog } from "./DispatchAgentDialog";
 import {
   ColorDot,
   GripVerticalIcon,
+  NoteIcon,
   ProgressBar,
   SubtaskCheck,
   SubtaskText,
@@ -31,27 +32,48 @@ import {
 
 export function TaskDetail({
   task,
-  dispatches = [],
   dispatchesBySubtask,
-  orcaReachable = true,
   nowMs,
   onNotice,
   onEditLineBackground,
+  onEditSubtaskDetail,
   onDeleteTask,
   onDeleteSubtask,
+  onFocusAgent,
+  focusingAgentId,
 }: {
   task: TaskModel | null;
-  dispatches?: AgentDispatchRecord[];
   dispatchesBySubtask?: Map<string, AgentDispatchRecord[]>;
-  orcaReachable?: boolean;
   nowMs?: number;
   onNotice?: (message: string) => void;
   onEditLineBackground?: (lineId: string) => void;
+  onEditSubtaskDetail?: (task: TaskModel, subtask: Subtask) => void;
   onDeleteTask?: (task: TaskModel) => void;
   onDeleteSubtask?: (task: TaskModel, subtask: Subtask) => void;
+  onFocusAgent?: (record: AgentDispatchRecord) => void | Promise<void>;
+  focusingAgentId?: string | null;
 }) {
   const [draft, setDraft] = useState("");
-  const [focusingSubId, setFocusingSubId] = useState<string | null>(null);
+  const [detailDraft, setDetailDraft] = useState("");
+  const [showNewDetail, setShowNewDetail] = useState(false);
+  const [localFocusingId, setLocalFocusingId] = useState<string | null>(null);
+  const activeFocusingId = focusingAgentId ?? localFocusingId;
+
+  const handleFocusRecord = async (record: AgentDispatchRecord) => {
+    if (onFocusAgent) {
+      await onFocusAgent(record);
+      return;
+    }
+    if (localFocusingId) return;
+    setLocalFocusingId(record.id);
+    const res = await agentDispatchActions.focus(record);
+    setLocalFocusingId(null);
+    if (!res.ok) {
+      onNotice?.(res.error ?? "无法跳转到 Orca 会话");
+    } else if (res.note) {
+      onNotice?.(res.note);
+    }
+  };
   const [dispatchTarget, setDispatchTarget] = useState<
     { kind: "task" } | { kind: "subtask"; subId: string } | null
   >(null);
@@ -76,8 +98,10 @@ export function TaskDetail({
   const addSub = () => {
     const title = draft.trim();
     if (!title) return;
-    plannerActions.addSubtask(task.id, title);
+    plannerActions.addSubtask(task.id, title, detailDraft);
     setDraft("");
+    setDetailDraft("");
+    setShowNewDetail(false);
   };
 
   const canReorderSubtasks = task.subtasks.length > 1;
@@ -190,13 +214,6 @@ export function TaskDetail({
           {formatMD(task.start)} – {formatMD(task.end)}
         </div>
       </div>
-
-      <TaskAgentSection
-        dispatches={dispatches}
-        orcaReachable={orcaReachable}
-        nowMs={nowMs}
-        onNotice={onNotice}
-      />
 
       <div>
         <div className="mb-1.5 flex justify-between text-[13px]">
@@ -366,12 +383,37 @@ export function TaskDetail({
                   <div className="min-w-0 flex-1">
                     <SubtaskText done={s.done}>{s.title}</SubtaskText>
                   </div>
+                  {onEditSubtaskDetail && (
+                    <button
+                      type="button"
+                      draggable={false}
+                      aria-label={
+                        s.detail
+                          ? `查看或编辑子任务「${s.title}」的任务详情`
+                          : `为子任务「${s.title}」编写任务详情`
+                      }
+                      title={
+                        s.detail
+                          ? `任务详情：${s.detail}\n点击编辑`
+                          : "提前编写子任务详情（派发 Agent 时自动传入）"
+                      }
+                      onClick={() => onEditSubtaskDetail(task, s)}
+                      className={`ml-auto inline-flex flex-none items-center gap-1 rounded-md px-1.5 py-1 text-[11px] font-medium transition-colors ${
+                        s.detail
+                          ? "border border-accent/25 bg-[#EEF3FF] text-accent hover:bg-[#DFE9FF]"
+                          : "text-muted opacity-75 group-hover:opacity-100 hover:bg-panel hover:text-ink focus-visible:opacity-100"
+                      }`}
+                    >
+                      <NoteIcon size={12} />
+                      <span>详情</span>
+                    </button>
+                  )}
                   <button
                     type="button"
                     draggable={false}
                     title={`派发子任务「${s.title}」给 Orca Agent`}
                     onClick={() => setDispatchTarget({ kind: "subtask", subId: s.id })}
-                    className="ml-auto flex-none rounded-md border border-accent/35 bg-[#EEF3FF] px-2 py-1 text-[11px] font-semibold text-accent hover:bg-[#DFE9FF]"
+                    className={`${onEditSubtaskDetail ? "" : "ml-auto "}flex-none rounded-md border border-accent/35 bg-[#EEF3FF] px-2 py-1 text-[11px] font-semibold text-accent hover:bg-[#DFE9FF]`}
                   >
                     派发
                   </button>
@@ -392,13 +434,49 @@ export function TaskDetail({
                     <TrashIcon size={14} />
                   </button>
                 </div>
+                {s.detail && (
+                  <div className={canReorderSubtasks ? "pl-13" : "pl-8"}>
+                    {onEditSubtaskDetail ? (
+                      <button
+                        type="button"
+                        draggable={false}
+                        onClick={() => onEditSubtaskDetail(task, s)}
+                        title={`${s.detail}\n点击编辑任务详情`}
+                        className="w-full rounded-lg border border-edge-soft bg-panel px-2.5 py-1.5 text-left text-[11px] leading-[1.45] text-ink-2 transition-colors hover:border-[#C4C9D2] hover:bg-[#F3F5F8]"
+                      >
+                        <span className="line-clamp-2 whitespace-pre-line break-words">
+                          {s.detail}
+                        </span>
+                      </button>
+                    ) : (
+                      <div
+                        title={s.detail}
+                        className="rounded-lg border border-edge-soft bg-panel px-2.5 py-1.5 text-[11px] leading-[1.45] text-ink-2"
+                      >
+                        <span className="line-clamp-2 whitespace-pre-line break-words">
+                          {s.detail}
+                        </span>
+                      </div>
+                    )}
+                  </div>
+                )}
                 {subPrimary && (
                   <div
                     className={`flex flex-wrap items-center gap-1.5 ${
                       canReorderSubtasks ? "pl-13" : "pl-8"
                     }`}
                   >
-                    <AgentStatusPill record={subPrimary} compact nowMs={nowMs} />
+                    <AgentStatusPill
+                      record={subPrimary}
+                      compact
+                      nowMs={nowMs}
+                      onFocus={
+                        canFocusDispatch(subPrimary)
+                          ? (rec) => void handleFocusRecord(rec)
+                          : undefined
+                      }
+                      focusing={activeFocusingId === subPrimary.id}
+                    />
                     {subDispatches.length > 1 && (
                       <span className="text-[10px] text-faint">
                         共 {subDispatches.length} 次
@@ -412,22 +490,19 @@ export function TaskDetail({
                         {subPrimary.branch}
                       </span>
                     )}
-                    {subPrimary.isLive && (
+                    {canFocusDispatch(subPrimary) && (
                       <button
                         type="button"
                         draggable={false}
-                        disabled={focusingSubId === s.id}
-                        onClick={async () => {
-                          setFocusingSubId(s.id);
-                          const res = await agentDispatchActions.focus(subPrimary);
-                          setFocusingSubId(null);
-                          if (!res.ok) {
-                            onNotice?.(res.error ?? "无法跳转到 Orca 会话");
-                          }
-                        }}
+                        disabled={activeFocusingId === subPrimary.id}
+                        onClick={() => void handleFocusRecord(subPrimary)}
                         className="ml-auto flex-none rounded px-1.5 py-0.5 text-[10px] font-medium text-accent hover:bg-[#EEF3FF] disabled:opacity-50"
                       >
-                        {focusingSubId === s.id ? "跳转中…" : "查看"}
+                        {activeFocusingId === subPrimary.id
+                          ? "跳转中…"
+                          : subPrimary.isLive
+                            ? "查看"
+                            : "工作区"}
                       </button>
                     )}
                   </div>
@@ -458,28 +533,92 @@ export function TaskDetail({
       )}
 
       <form
-        className="flex gap-2"
+        className="flex flex-col gap-2"
         onSubmit={(e) => {
           e.preventDefault();
           addSub();
         }}
       >
-        <label htmlFor="new-subtask" className="sr-only">
-          新子任务
-        </label>
-        <input
-          id="new-subtask"
-          value={draft}
-          onChange={(e) => setDraft(e.target.value)}
-          placeholder="再拆一步，比如：约设计评审"
-          className="min-h-10 min-w-0 flex-1 rounded-lg border border-[#D5D9E0] px-3 text-[13px]"
-        />
-        <button
-          type="submit"
-          className="min-h-10 rounded-lg bg-ink px-3.5 text-[13px] font-semibold text-white"
-        >
-          拆分
-        </button>
+        <div className="flex gap-2">
+          <label htmlFor="new-subtask" className="sr-only">
+            新子任务
+          </label>
+          <input
+            id="new-subtask"
+            value={draft}
+            onChange={(e) => setDraft(e.target.value)}
+            placeholder="再拆一步，比如：约设计评审"
+            className="min-h-10 min-w-0 flex-1 rounded-lg border border-[#D5D9E0] px-3 text-[13px]"
+          />
+          <button
+            type="submit"
+            className="min-h-10 rounded-lg bg-ink px-3.5 text-[13px] font-semibold text-white"
+          >
+            拆分
+          </button>
+        </div>
+        {showNewDetail ? (
+          <div className="flex flex-col gap-1.5 rounded-xl border border-edge bg-panel p-2.5">
+            <div className="flex items-center justify-between gap-2 text-[11px] text-muted">
+              <span className="inline-flex items-center gap-1 font-medium">
+                <NoteIcon size={12} />
+                任务详情（可选，派发 Agent 时自动传入）
+              </span>
+              <button
+                type="button"
+                onClick={() => setShowNewDetail(false)}
+                className="rounded px-1.5 py-0.5 text-muted hover:bg-edge-soft hover:text-ink"
+              >
+                收起
+              </button>
+            </div>
+            <textarea
+              id="new-subtask-detail"
+              rows={3}
+              value={detailDraft}
+              onChange={(e) => setDetailDraft(e.target.value)}
+              onKeyDown={(e) => {
+                if ((e.metaKey || e.ctrlKey) && e.key === "Enter") {
+                  e.preventDefault();
+                  addSub();
+                }
+              }}
+              placeholder="提前写明需求说明、涉及文件、约束条件或验收标准…"
+              className="w-full resize-y rounded-lg border border-[#D5D9E0] bg-white px-2.5 py-2 text-xs leading-relaxed text-ink placeholder:text-[#9CA3AF] focus:border-accent focus:outline-none"
+            />
+            <div className="flex items-center justify-between text-[11px] text-faint">
+              <span>
+                {detailDraft.trim().length > 0
+                  ? `${detailDraft.trim().length} 字 · Ctrl+↵ 创建`
+                  : "Ctrl+↵ 直接创建子任务"}
+              </span>
+              {detailDraft.trim().length > 0 && (
+                <button
+                  type="button"
+                  onClick={() => setDetailDraft("")}
+                  className="rounded px-1 text-muted hover:bg-[#FDECEC] hover:text-[#B42318]"
+                >
+                  清空
+                </button>
+              )}
+            </div>
+          </div>
+        ) : (
+          <div className="flex items-center justify-between">
+            <button
+              type="button"
+              onClick={() => setShowNewDetail(true)}
+              className="inline-flex items-center gap-1 rounded-md px-1.5 py-1 text-xs font-medium text-muted transition-colors hover:bg-panel hover:text-accent"
+            >
+              <NoteIcon size={13} />
+              <span>
+                {detailDraft.trim()
+                  ? `已写任务详情（${detailDraft.trim().length} 字）`
+                  : "+ 提前编写任务详情"}
+              </span>
+            </button>
+          </div>
+        )}
       </form>
       <p className="m-0 text-xs leading-normal text-muted">
         子任务全部勾完，父任务自动移到「已完成」；勾了一部分就算「进行中」

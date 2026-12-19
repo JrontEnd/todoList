@@ -1,6 +1,11 @@
 "use client";
 
-import { useState } from "react";
+import {
+  useState,
+  type DragEvent,
+  type KeyboardEvent,
+  type MouseEvent,
+} from "react";
 import {
   formatAgentLabel,
   formatRelativeTime,
@@ -84,7 +89,51 @@ export function AgentStateDot({
   );
 }
 
-function buildDispatchTooltip(record: AgentDispatchRecord, nowMs?: number): string {
+export function canFocusDispatch(
+  record?: AgentDispatchRecord | null,
+): record is AgentDispatchRecord {
+  if (!record) return false;
+  return Boolean(
+    record.isLive ||
+      record.worktreeId ||
+      record.projectPath ||
+      record.handle.startsWith("term_"),
+  );
+}
+
+export function JumpArrowIcon({ className = "size-2.5" }: { className?: string }) {
+  return (
+    <svg
+      viewBox="0 0 12 12"
+      fill="none"
+      aria-hidden="true"
+      className={`flex-none opacity-70 transition-transform group-hover/jump:translate-x-[0.5px] group-hover/jump:-translate-y-[0.5px] group-hover/jump:opacity-100 ${className}`}
+    >
+      <path
+        d="M3.5 8.5L8.5 3.5M4.5 3.5H8.5V7.5"
+        stroke="currentColor"
+        strokeWidth="1.4"
+        strokeLinecap="round"
+        strokeLinejoin="round"
+      />
+    </svg>
+  );
+}
+
+function buildFocusHint(record: AgentDispatchRecord): string {
+  if (record.isLive) {
+    return record.surface === "chat"
+      ? "点击一键跳转到 Orca 对应工作区"
+      : "点击一键跳转到 Orca 对应终端";
+  }
+  return "会话已关闭，点击在 Orca 中打开对应工作区";
+}
+
+function buildDispatchTooltip(
+  record: AgentDispatchRecord,
+  nowMs?: number,
+  clickable = false,
+): string {
   const parts: string[] = [
     `${formatAgentLabel(record.agent)} · ${getAgentStateLabel(record.state, record.outcome)}`,
   ];
@@ -111,6 +160,9 @@ function buildDispatchTooltip(record: AgentDispatchRecord, nowMs?: number): stri
   if (rel) {
     parts.push(`更新：${rel}`);
   }
+  if (clickable) {
+    parts.push(buildFocusHint(record));
+  }
   return parts.join("\n");
 }
 
@@ -119,23 +171,57 @@ export function AgentStatusPill({
   compact = false,
   showAgent = true,
   nowMs,
+  onFocus,
+  focusing = false,
 }: {
   record: AgentDispatchRecord;
   compact?: boolean;
   showAgent?: boolean;
   nowMs?: number;
+  onFocus?: (record: AgentDispatchRecord) => void;
+  focusing?: boolean;
 }) {
   const tone = stateToneClasses(record.state, record.outcome);
   const stateLabel = getAgentStateLabel(record.state, record.outcome);
   const agentLabel = formatAgentLabel(record.agent);
   const text = showAgent ? `${agentLabel} ${stateLabel}` : stateLabel;
+  const clickable = Boolean(onFocus && canFocusDispatch(record));
+  const tooltip = buildDispatchTooltip(record, nowMs, clickable);
+  const sizeClass = compact
+    ? "px-1.5 py-0.5 text-[10px] leading-tight"
+    : "px-2 py-0.5 text-[11px] leading-tight";
+
+  if (clickable && onFocus) {
+    return (
+      <button
+        type="button"
+        draggable={false}
+        disabled={focusing}
+        title={tooltip}
+        aria-label={`${text}，${buildFocusHint(record)}`}
+        onMouseDown={(e) => e.stopPropagation()}
+        onDragStart={(e) => {
+          e.preventDefault();
+          e.stopPropagation();
+        }}
+        onKeyDown={(e) => e.stopPropagation()}
+        onClick={(e) => {
+          e.stopPropagation();
+          onFocus(record);
+        }}
+        className={`group/jump inline-flex max-w-full cursor-pointer items-center gap-1 rounded-full border font-medium whitespace-nowrap transition-[filter,box-shadow,transform] hover:brightness-[0.96] hover:shadow-[0_1px_2px_rgba(15,23,42,.08)] focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-accent active:scale-[0.98] disabled:cursor-wait disabled:opacity-70 ${tone.pill} ${sizeClass}`}
+      >
+        <AgentStateDot state={record.state} outcome={record.outcome} size="xs" />
+        <span className="truncate">{focusing ? "跳转中…" : text}</span>
+        {!focusing && <JumpArrowIcon className={compact ? "size-2.5" : "size-3"} />}
+      </button>
+    );
+  }
 
   return (
     <span
-      title={buildDispatchTooltip(record, nowMs)}
-      className={`inline-flex max-w-full items-center gap-1.5 rounded-full border font-medium whitespace-nowrap ${tone.pill} ${
-        compact ? "px-1.5 py-0.5 text-[10px] leading-tight" : "px-2 py-0.5 text-[11px] leading-tight"
-      }`}
+      title={tooltip}
+      className={`inline-flex max-w-full items-center gap-1.5 rounded-full border font-medium whitespace-nowrap ${tone.pill} ${sizeClass}`}
     >
       <AgentStateDot state={record.state} outcome={record.outcome} size="xs" />
       <span className="truncate">{text}</span>
@@ -147,10 +233,14 @@ export function TaskAgentBadge({
   dispatches,
   variant = "inline",
   nowMs,
+  onFocus,
+  focusingId,
 }: {
   dispatches: AgentDispatchRecord[];
   variant?: "card" | "inline" | "compact";
   nowMs?: number;
+  onFocus?: (record: AgentDispatchRecord) => void;
+  focusingId?: string | null;
 }) {
   const summary = summarizeTaskDispatches(dispatches);
   if (!summary.primary) return null;
@@ -158,17 +248,46 @@ export function TaskAgentBadge({
   const tone = stateToneClasses(primary.state, primary.outcome);
   const stateLabel = getAgentStateLabel(primary.state, primary.outcome);
   const agentLabel = formatAgentLabel(primary.agent);
+  const clickable = Boolean(onFocus && canFocusDispatch(primary));
+  const isFocusing = Boolean(focusingId && focusingId === primary.id);
 
   const tooltip =
     dispatches.length === 1
-      ? buildDispatchTooltip(primary, nowMs)
+      ? buildDispatchTooltip(primary, nowMs, clickable)
       : [
           `关联 ${dispatches.length} 个 Agent 任务（${summary.workingCount} 执行中 / ${summary.blockedCount} 等待确认 / ${summary.doneCount} 已完成）`,
           ...dispatches.slice(0, 4).map((d) => {
             const scope = d.subtaskTitle ? `[${d.subtaskTitle}] ` : "";
             return `• ${scope}${formatAgentLabel(d.agent)} · ${getAgentStateLabel(d.state, d.outcome)}`;
           }),
+          ...(clickable
+            ? [
+                `点击跳转到 Orca：${formatAgentLabel(primary.agent)}（${primary.subtaskTitle || primary.branch || primary.workspaceName}）`,
+              ]
+            : []),
         ].join("\n");
+
+  const interactiveHandlers =
+    clickable && onFocus
+      ? {
+          type: "button" as const,
+          draggable: false as const,
+          disabled: isFocusing,
+          onMouseDown: (e: MouseEvent) => e.stopPropagation(),
+          onDragStart: (e: DragEvent) => {
+            e.preventDefault();
+            e.stopPropagation();
+          },
+          onKeyDown: (e: KeyboardEvent) => e.stopPropagation(),
+          onClick: (e: MouseEvent) => {
+            e.stopPropagation();
+            onFocus(primary);
+          },
+        }
+      : null;
+
+  const interactiveClass =
+    "group/jump cursor-pointer transition-[filter,box-shadow,transform] hover:brightness-[0.96] hover:shadow-[0_1px_3px_rgba(15,23,42,.08)] focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-accent active:scale-[0.99] disabled:cursor-wait disabled:opacity-70";
 
   if (variant === "compact") {
     const label =
@@ -183,6 +302,20 @@ export function TaskAgentBadge({
           : summary.total > 1
             ? `${stateLabel}·${summary.total}`
             : stateLabel;
+    if (interactiveHandlers) {
+      return (
+        <button
+          {...interactiveHandlers}
+          title={tooltip}
+          aria-label={`${agentLabel} ${label}，${buildFocusHint(primary)}`}
+          className={`inline-flex flex-none items-center gap-1 rounded-full border px-1.5 py-0.5 text-[10px] leading-none font-medium whitespace-nowrap ${tone.pill} ${interactiveClass}`}
+        >
+          <AgentStateDot state={primary.state} outcome={primary.outcome} size="xs" />
+          <span>{isFocusing ? "跳转中…" : label}</span>
+          {!isFocusing && <JumpArrowIcon className="size-2.5" />}
+        </button>
+      );
+    }
     return (
       <span
         title={tooltip}
@@ -207,6 +340,20 @@ export function TaskAgentBadge({
           : summary.total > 1
             ? `${agentLabel} ${stateLabel} · ${summary.total}`
             : `${agentLabel} ${stateLabel}`;
+    if (interactiveHandlers) {
+      return (
+        <button
+          {...interactiveHandlers}
+          title={tooltip}
+          aria-label={`${label}，${buildFocusHint(primary)}`}
+          className={`inline-flex max-w-full flex-none items-center gap-1 rounded-full border px-2 py-0.5 text-[11px] leading-tight font-medium whitespace-nowrap ${tone.pill} ${interactiveClass}`}
+        >
+          <AgentStateDot state={primary.state} outcome={primary.outcome} size="xs" />
+          <span className="truncate">{isFocusing ? "跳转中…" : label}</span>
+          {!isFocusing && <JumpArrowIcon className="size-3" />}
+        </button>
+      );
+    }
     return (
       <span
         title={tooltip}
@@ -239,25 +386,49 @@ export function TaskAgentBadge({
         ? `子任务：${primary.subtaskTitle}`
         : "";
 
+  const cardInner = (
+    <>
+      <span className="flex w-full items-center gap-1.5">
+        <AgentStateDot state={primary.state} outcome={primary.outcome} size="xs" />
+        <span className="truncate font-semibold">
+          {isFocusing ? "正在跳转 Orca…" : `${agentLabel} · ${stateLabel}`}
+        </span>
+        {metaRight && (
+          <span className="ml-auto flex-none max-w-[110px] truncate text-[10px] opacity-80">
+            {metaRight}
+          </span>
+        )}
+        {clickable && !isFocusing && (
+          <JumpArrowIcon
+            className={`size-3 ${metaRight ? "" : "ml-auto"}`}
+          />
+        )}
+      </span>
+      {liveLine && (
+        <span className="w-full truncate text-[10px] opacity-85">{liveLine}</span>
+      )}
+    </>
+  );
+
+  if (interactiveHandlers) {
+    return (
+      <button
+        {...interactiveHandlers}
+        title={tooltip}
+        aria-label={`${agentLabel} ${stateLabel}，${buildFocusHint(primary)}`}
+        className={`mt-2 flex w-full flex-col gap-1 rounded-lg border px-2 py-1.5 text-left text-[11px] ${tone.pill} ${interactiveClass}`}
+      >
+        {cardInner}
+      </button>
+    );
+  }
+
   return (
     <span
       title={tooltip}
       className={`mt-2 flex flex-col gap-1 rounded-lg border px-2 py-1.5 text-[11px] ${tone.pill}`}
     >
-      <span className="flex items-center gap-1.5">
-        <AgentStateDot state={primary.state} outcome={primary.outcome} size="xs" />
-        <span className="truncate font-semibold">
-          {agentLabel} · {stateLabel}
-        </span>
-        {metaRight && (
-          <span className="ml-auto flex-none truncate max-w-[110px] text-[10px] opacity-80">
-            {metaRight}
-          </span>
-        )}
-      </span>
-      {liveLine && (
-        <span className="truncate text-[10px] opacity-85">{liveLine}</span>
-      )}
+      {cardInner}
     </span>
   );
 }
@@ -267,16 +438,21 @@ export function TaskAgentSection({
   orcaReachable,
   nowMs,
   onNotice,
+  onFocusAgent,
+  focusingAgentId,
 }: {
   dispatches: AgentDispatchRecord[];
   orcaReachable: boolean;
   nowMs?: number;
   onNotice?: (message: string) => void;
+  onFocusAgent?: (record: AgentDispatchRecord) => void | Promise<void>;
+  focusingAgentId?: string | null;
 }) {
   const [showAllHistory, setShowAllHistory] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
-  const [focusingId, setFocusingId] = useState<string | null>(null);
+  const [localFocusingId, setLocalFocusingId] = useState<string | null>(null);
   const [dismissingId, setDismissingId] = useState<string | null>(null);
+  const activeFocusingId = focusingAgentId ?? localFocusingId;
 
   if (dispatches.length === 0) return null;
 
@@ -302,12 +478,18 @@ export function TaskAgentSection({
   };
 
   const handleFocus = async (record: AgentDispatchRecord) => {
-    if (focusingId) return;
-    setFocusingId(record.id);
+    if (onFocusAgent) {
+      await onFocusAgent(record);
+      return;
+    }
+    if (localFocusingId) return;
+    setLocalFocusingId(record.id);
     const res = await agentDispatchActions.focus(record);
-    setFocusingId(null);
+    setLocalFocusingId(null);
     if (!res.ok) {
       onNotice?.(res.error ?? "无法跳转到 Orca 会话");
+    } else if (res.note) {
+      onNotice?.(res.note);
     }
   };
 
@@ -371,7 +553,13 @@ export function TaskAgentSection({
               className="flex flex-col gap-1.5 rounded-lg border border-edge-soft bg-white p-2.5"
             >
               <div className="flex items-center gap-1.5">
-                <AgentStatusPill record={rec} compact nowMs={nowMs} />
+                <AgentStatusPill
+                  record={rec}
+                  compact
+                  nowMs={nowMs}
+                  onFocus={canFocusDispatch(rec) ? (r) => void handleFocus(r) : undefined}
+                  focusing={activeFocusingId === rec.id}
+                />
                 {rec.model && (
                   <span className="min-w-0 truncate text-[11px] text-muted">
                     {rec.model}
@@ -415,14 +603,18 @@ export function TaskAgentSection({
               )}
 
               <div className="flex items-center justify-end gap-1.5 pt-0.5">
-                {rec.isLive && (
+                {canFocusDispatch(rec) && (
                   <button
                     type="button"
-                    disabled={focusingId === rec.id}
+                    disabled={activeFocusingId === rec.id}
                     onClick={() => void handleFocus(rec)}
                     className="rounded-md border border-edge bg-white px-2 py-0.5 text-[11px] font-medium text-ink-2 transition-colors hover:border-[#C4C9D2] hover:bg-panel hover:text-accent disabled:opacity-50"
                   >
-                    {focusingId === rec.id ? "跳转中…" : "在 Orca 查看"}
+                    {activeFocusingId === rec.id
+                      ? "跳转中…"
+                      : rec.isLive
+                        ? "在 Orca 查看"
+                        : "打开工作区"}
                   </button>
                 )}
                 <button

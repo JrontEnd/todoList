@@ -189,8 +189,80 @@ export interface DispatchRecord {
 export function stripSessionPrefix(raw?: string | null): string | undefined {
   const trimmed = raw?.trim()
   if (!trimmed) return undefined
-  const cleaned = trimmed.replace(/^orca_session_id:/, '').trim()
-  return cleaned || undefined
+  if (trimmed.startsWith('orca_session_id:')) {
+    const cleaned = trimmed.slice('orca_session_id:'.length).trim()
+    return cleaned || undefined
+  }
+  if (trimmed.startsWith('structured-agent-session-')) {
+    const withoutPrefix = trimmed.slice('structured-agent-session-'.length)
+    const colonIdx = withoutPrefix.indexOf(':')
+    const cleaned = (colonIdx >= 0 ? withoutPrefix.slice(0, colonIdx) : withoutPrefix).trim()
+    return cleaned || undefined
+  }
+  return trimmed
+}
+
+export function extractOrcaSessionId(raw?: string | null): string | undefined {
+  const trimmed = raw?.trim()
+  if (!trimmed) return undefined
+  if (
+    trimmed.startsWith('orca_session_id:') ||
+    trimmed.startsWith('structured-agent-session-')
+  ) {
+    return stripSessionPrefix(trimmed)
+  }
+  return undefined
+}
+
+const MAX_AGENT_TITLE_LENGTH = 120
+
+export function formatAgentTaskTitle(
+  taskTitle: string,
+  subtaskTitle?: string | null
+): string {
+  const raw = (subtaskTitle?.trim() || taskTitle?.trim() || '')
+    .replace(/\s+/g, ' ')
+    .trim()
+  if (!raw) return ''
+  if (raw.length <= MAX_AGENT_TITLE_LENGTH) return raw
+  return `${raw.slice(0, MAX_AGENT_TITLE_LENGTH - 1).trimEnd()}…`
+}
+
+export function buildOrcaRenameArgs(input: {
+  handle?: string | null
+  orcaSessionId?: string | null
+  surface?: LaunchSurface
+  title: string
+}): { kind: 'chat' | 'terminal'; args: string[] } | null {
+  const cleanTitle = input.title.replace(/\s+/g, ' ').trim()
+  if (!cleanTitle) return null
+
+  const handle = input.handle?.trim() ?? ''
+  if (handle.startsWith('term_')) {
+    return {
+      kind: 'terminal',
+      args: ['terminal', 'rename', '--terminal', handle, `--title=${cleanTitle}`]
+    }
+  }
+
+  const isChat =
+    input.surface === 'chat' ||
+    handle.startsWith('orca_session_id:') ||
+    handle.startsWith('structured-agent-session-')
+
+  if (isChat) {
+    const sessionId =
+      stripSessionPrefix(input.orcaSessionId) ??
+      extractOrcaSessionId(handle) ??
+      (handle ? stripSessionPrefix(handle) : undefined)
+    if (!sessionId) return null
+    return {
+      kind: 'chat',
+      args: ['chat', 'rename', '--session', sessionId, `--name=${cleanTitle}`]
+    }
+  }
+
+  return null
 }
 
 export function agentStatePriority(state: AgentLiveState): number {

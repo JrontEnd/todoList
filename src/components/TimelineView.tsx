@@ -42,6 +42,8 @@ interface Props {
   onEditLineBackground?: (lineId: string) => void;
   dispatchesByTask?: Map<string, AgentDispatchRecord[]>;
   nowMs?: number;
+  onFocusAgent?: (record: AgentDispatchRecord) => void;
+  focusingAgentId?: string | null;
 }
 
 interface DragSession {
@@ -91,6 +93,8 @@ export function TimelineView({
   onEditLineBackground,
   dispatchesByTask,
   nowMs,
+  onFocusAgent,
+  focusingAgentId,
 }: Props) {
   const scrollRef = useRef<HTMLDivElement>(null);
   const sessionRef = useRef<DragSession | null>(null);
@@ -746,6 +750,8 @@ export function TimelineView({
                             dispatches={dispatchesByTask?.get(t.id) ?? []}
                             variant="compact"
                             nowMs={nowMs}
+                            onFocus={onFocusAgent}
+                            focusingId={focusingAgentId}
                           />
                         </div>
                         {onDeleteTask && (

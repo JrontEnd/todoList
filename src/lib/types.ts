@@ -12,6 +12,8 @@ export interface Subtask {
   id: string;
   title: string;
   done: boolean;
+  /** 子任务提前编写的任务详情，派发 Agent 时会自动附带 */
+  detail?: string;
 }
 
 export interface Task {

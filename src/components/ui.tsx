@@ -128,3 +128,24 @@ export function TrashIcon({ size = 14 }: { size?: number }) {
     </svg>
   );
 }
+
+export function NoteIcon({ size = 14 }: { size?: number }) {
+  return (
+    <svg
+      width={size}
+      height={size}
+      viewBox="0 0 16 16"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="1.45"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden="true"
+    >
+      <path d="M4 2.25h5.25L12.5 5.5v7.25a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1v-9.5a1 1 0 0 1 1-1Z" />
+      <path d="M9.25 2.25V5.5h3.25" />
+      <path d="M5.5 8.25h5" />
+      <path d="M5.5 10.75h3.5" />
+    </svg>
+  );
+}

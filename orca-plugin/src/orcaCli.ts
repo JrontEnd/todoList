@@ -3,7 +3,15 @@ import fs from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import { promisify } from 'node:util'
-import type { AgentOption, EffortLevel, LaunchSurface, ModelFamilyOption } from './model'
+import {
+  buildOrcaRenameArgs,
+  extractOrcaSessionId,
+  stripSessionPrefix,
+  type AgentOption,
+  type EffortLevel,
+  type LaunchSurface,
+  type ModelFamilyOption
+} from './model'
 
 const execFileAsync = promisify(execFile)
 
@@ -571,27 +579,44 @@ export async function launchAgentViaCli(input: CliLaunchInput): Promise<CliLaunc
   const result = (parsed.result ?? {}) as Record<string, unknown>
   const launch = (result.launch ?? result) as Record<string, unknown>
   const outcome = (launch.outcome ?? result.outcome) as
-    | { kind?: string; handle?: string }
+    | { kind?: string; handle?: string; sessionId?: string }
     | undefined
 
-  const handle =
-    (typeof outcome?.handle === 'string' && outcome.handle) ||
-    (typeof result.terminalId === 'string' && result.terminalId) ||
-    (typeof result.agentTerminalHandle === 'string' && result.agentTerminalHandle) ||
-    (typeof result.orcaSessionId === 'string' && result.orcaSessionId) ||
-    `cli-${Date.now()}`
-  const rawSid =
-    (typeof result.orcaSessionId === 'string' && result.orcaSessionId) ||
-    (typeof launch.orcaSessionId === 'string' && launch.orcaSessionId) ||
-    (handle.startsWith('orca_session_id:') ? handle : '')
-  const orcaSessionId = rawSid.replace(/^orca_session_id:/, '').trim() || undefined
+  const rawHandle =
+    (typeof outcome?.handle === 'string' && outcome.handle.trim()) ||
+    (typeof result.terminalId === 'string' && result.terminalId.trim()) ||
+    (typeof result.agentTerminalHandle === 'string' && result.agentTerminalHandle.trim()) ||
+    (typeof result.orcaSessionId === 'string' && result.orcaSessionId.trim()) ||
+    (typeof launch.orcaSessionId === 'string' && launch.orcaSessionId.trim()) ||
+    (typeof result.sessionId === 'string' && result.sessionId.trim()) ||
+    (typeof launch.sessionId === 'string' && launch.sessionId.trim()) ||
+    (typeof outcome?.sessionId === 'string' && outcome.sessionId.trim()) ||
+    ''
+  const handle = rawHandle || `cli-${Date.now()}`
   const outcomeKind = typeof outcome?.kind === 'string' ? outcome.kind : undefined
+  const outcomeKindLower = outcomeKind?.toLowerCase() ?? ''
   const inferredSurface: LaunchSurface =
-    outcomeKind?.toLowerCase().includes('chat') ||
-    outcomeKind?.toLowerCase().includes('structured') ||
-    handle.startsWith('orca_session_id:')
+    outcomeKindLower.includes('chat') ||
+    outcomeKindLower.includes('structured') ||
+    handle.startsWith('orca_session_id:') ||
+    handle.startsWith('structured-agent-session-')
       ? 'chat'
-      : (resolvedSurface ?? 'terminal')
+      : outcomeKindLower.includes('terminal') || handle.startsWith('term_')
+        ? 'terminal'
+        : (resolvedSurface ?? 'terminal')
+  const orcaSessionId =
+    stripSessionPrefix(
+      (typeof result.orcaSessionId === 'string' && result.orcaSessionId) ||
+        (typeof launch.orcaSessionId === 'string' && launch.orcaSessionId) ||
+        (typeof result.sessionId === 'string' && result.sessionId) ||
+        (typeof launch.sessionId === 'string' && launch.sessionId) ||
+        (typeof outcome?.sessionId === 'string' && outcome.sessionId) ||
+        undefined
+    ) ??
+    extractOrcaSessionId(handle) ??
+    (inferredSurface === 'chat' && rawHandle && !rawHandle.startsWith('term_')
+      ? stripSessionPrefix(rawHandle)
+      : undefined)
 
   return {
     handle,
@@ -709,28 +734,45 @@ export async function createWorktreeAndLaunchViaCli(
     | undefined
   const launch = (result.launch ?? result) as Record<string, unknown>
   const outcome = (launch.outcome ?? result.outcome) as
-    | { kind?: string; handle?: string }
+    | { kind?: string; handle?: string; sessionId?: string }
     | undefined
 
-  const handle =
-    (typeof outcome?.handle === 'string' && outcome.handle) ||
-    (typeof result.agentTerminalHandle === 'string' && result.agentTerminalHandle) ||
-    (typeof result.terminalId === 'string' && result.terminalId) ||
-    (typeof result.orcaSessionId === 'string' && result.orcaSessionId) ||
-    `cli-wt-${Date.now()}`
+  const rawHandle =
+    (typeof outcome?.handle === 'string' && outcome.handle.trim()) ||
+    (typeof result.agentTerminalHandle === 'string' && result.agentTerminalHandle.trim()) ||
+    (typeof result.terminalId === 'string' && result.terminalId.trim()) ||
+    (typeof result.orcaSessionId === 'string' && result.orcaSessionId.trim()) ||
+    (typeof launch.orcaSessionId === 'string' && launch.orcaSessionId.trim()) ||
+    (typeof result.sessionId === 'string' && result.sessionId.trim()) ||
+    (typeof launch.sessionId === 'string' && launch.sessionId.trim()) ||
+    (typeof outcome?.sessionId === 'string' && outcome.sessionId.trim()) ||
+    ''
+  const handle = rawHandle || `cli-wt-${Date.now()}`
 
-  const rawSid =
-    (typeof result.orcaSessionId === 'string' && result.orcaSessionId) ||
-    (typeof launch.orcaSessionId === 'string' && launch.orcaSessionId) ||
-    (handle.startsWith('orca_session_id:') ? handle : '')
-  const orcaSessionId = rawSid.replace(/^orca_session_id:/, '').trim() || undefined
   const outcomeKind = typeof outcome?.kind === 'string' ? outcome.kind : undefined
+  const outcomeKindLower = outcomeKind?.toLowerCase() ?? ''
   const inferredSurface: LaunchSurface =
-    outcomeKind?.toLowerCase().includes('chat') ||
-    outcomeKind?.toLowerCase().includes('structured') ||
-    handle.startsWith('orca_session_id:')
+    outcomeKindLower.includes('chat') ||
+    outcomeKindLower.includes('structured') ||
+    handle.startsWith('orca_session_id:') ||
+    handle.startsWith('structured-agent-session-')
       ? 'chat'
-      : (resolvedSurface ?? 'terminal')
+      : outcomeKindLower.includes('terminal') || handle.startsWith('term_')
+        ? 'terminal'
+        : (resolvedSurface ?? 'terminal')
+  const orcaSessionId =
+    stripSessionPrefix(
+      (typeof result.orcaSessionId === 'string' && result.orcaSessionId) ||
+        (typeof launch.orcaSessionId === 'string' && launch.orcaSessionId) ||
+        (typeof result.sessionId === 'string' && result.sessionId) ||
+        (typeof launch.sessionId === 'string' && launch.sessionId) ||
+        (typeof outcome?.sessionId === 'string' && outcome.sessionId) ||
+        undefined
+    ) ??
+    extractOrcaSessionId(handle) ??
+    (inferredSurface === 'chat' && rawHandle && !rawHandle.startsWith('term_')
+      ? stripSessionPrefix(rawHandle)
+      : undefined)
 
   const rawCreatedBranch =
     typeof createdWt?.branch === 'string'
@@ -756,6 +798,32 @@ export async function createWorktreeAndLaunchViaCli(
         : undefined,
     branch: rawCreatedBranch || input.newBranch?.trim() || undefined
   }
+}
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms))
+}
+
+export async function setAgentTitleViaCli(input: {
+  handle?: string | null
+  orcaSessionId?: string | null
+  surface?: LaunchSurface
+  title: string
+}): Promise<boolean> {
+  const command = buildOrcaRenameArgs(input)
+  if (!command) return false
+
+  const retryDelays = command.kind === 'chat' ? [0, 350, 700] : [0, 300]
+  for (const delay of retryDelays) {
+    if (delay > 0) await sleep(delay)
+    try {
+      await runOrcaJson(command.args, 8_000)
+      return true
+    } catch {
+      // Retry briefly in case the newly launched tab/session is still initializing.
+    }
+  }
+  return false
 }
 
 export async function focusAgentViaCli(input: {

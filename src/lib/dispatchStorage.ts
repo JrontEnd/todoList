@@ -2,6 +2,7 @@ import crypto from "node:crypto";
 import fs from "node:fs/promises";
 import path from "node:path";
 import {
+  extractOrcaSessionId,
   getDispatchKeys,
   normalizeAgentState,
   stripSessionPrefix,
@@ -165,17 +166,17 @@ function parseDispatchRecord(raw: unknown): AgentDispatchRecord | null {
     typeof r.updatedAt === "number" && Number.isFinite(r.updatedAt)
       ? r.updatedAt
       : launchedAt;
-  const orcaSessionId = stripSessionPrefix(
-    typeof r.orcaSessionId === "string"
-      ? r.orcaSessionId
-      : handle.startsWith("orca_session_id:")
-        ? handle
-        : undefined,
-  );
+  const orcaSessionId =
+    stripSessionPrefix(
+      typeof r.orcaSessionId === "string" ? r.orcaSessionId : undefined,
+    ) ??
+    extractOrcaSessionId(handle) ??
+    extractOrcaSessionId(typeof r.paneKey === "string" ? r.paneKey : undefined);
   const surface =
     r.surface === "chat" || r.surface === "terminal"
       ? r.surface
-      : handle.startsWith("orca_session_id:")
+      : handle.startsWith("orca_session_id:") ||
+          handle.startsWith("structured-agent-session-")
         ? "chat"
         : undefined;
 

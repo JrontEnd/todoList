@@ -40,6 +40,7 @@ interface ServerStoreResponse {
   backupCount: number;
   snapshotCount: number;
   backgroundsRevision?: number;
+  subtaskDetailsRevision?: number;
   recoveredFromBackup?: string;
 }
 
@@ -65,6 +66,7 @@ let pendingMutations = 0;
 let mutationChain: Promise<void> = Promise.resolve();
 let unsyncedLocalDirty = false;
 let syncedBackgroundsRev = 0;
+let syncedSubtaskDetailsRev = 0;
 let pollTimer: number | null = null;
 let focusAttached = false;
 
@@ -124,6 +126,7 @@ function getServerSyncSnapshot(): PlannerSyncState {
 function applyServerResponse(res: ServerStoreResponse, forceReplaceData: boolean) {
   const serverRev = res.envelope.revision;
   const serverBgRev = res.backgroundsRevision ?? 0;
+  const serverSubDetailsRev = res.subtaskDetailsRevision ?? 0;
   const shouldReplace =
     forceReplaceData || (pendingMutations === 0 && !unsyncedLocalDirty);
 
@@ -134,6 +137,7 @@ function applyServerResponse(res: ServerStoreResponse, forceReplaceData: boolean
   }
 
   syncedBackgroundsRev = serverBgRev;
+  syncedSubtaskDetailsRev = serverSubDetailsRev;
 
   try {
     window.localStorage.setItem(SYNCED_REV_KEY, String(serverRev));
@@ -242,6 +246,7 @@ async function pollFromServer() {
     if (
       serverRes.envelope.revision !== syncState.revision ||
       (serverRes.backgroundsRevision ?? 0) !== syncedBackgroundsRev ||
+      (serverRes.subtaskDetailsRevision ?? 0) !== syncedSubtaskDetailsRev ||
       syncState.status !== "synced"
     ) {
       applyServerResponse(serverRes, false);
@@ -364,8 +369,28 @@ export const plannerActions = {
     dispatchOperation({ op: "toggleSubtask", taskId, subId });
   },
 
-  addSubtask(taskId: string, title: string) {
-    dispatchOperation({ op: "addSubtask", id: newId("s"), taskId, title });
+  addSubtask(taskId: string, title: string, detail?: string) {
+    const trimmedDetail = detail?.trim();
+    dispatchOperation({
+      op: "addSubtask",
+      id: newId("s"),
+      taskId,
+      title,
+      ...(trimmedDetail ? { detail: trimmedDetail } : {}),
+    });
+  },
+
+  setSubtaskDetail(
+    taskId: string,
+    subId: string,
+    detail: string,
+  ): Promise<{ ok: boolean; error?: string }> {
+    return dispatchOperationWithAck({
+      op: "setSubtaskDetail",
+      taskId,
+      subId,
+      detail,
+    }).settled;
   },
 
   removeSubtask(taskId: string, subId: string) {

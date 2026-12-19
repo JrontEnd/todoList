@@ -24,6 +24,7 @@ export interface ReadStoreResult {
   backupCount: number;
   snapshotCount: number;
   backgroundsRevision: number;
+  subtaskDetailsRevision: number;
   recoveredFromBackup?: string;
 }
 
@@ -32,6 +33,13 @@ interface LineBackgroundsEnvelope {
   revision: number;
   updatedAt: string;
   backgrounds: Record<string, string>;
+}
+
+interface SubtaskDetailsEnvelope {
+  schemaVersion: 1;
+  revision: number;
+  updatedAt: string;
+  details: Record<string, string>;
 }
 
 export interface BackupEntry {
@@ -83,6 +91,15 @@ function storePaths(filePath: string) {
     lineBackgroundsPath: path.join(dir, "line-backgrounds.json"),
     lineBackgroundsLastGoodPath: path.join(dir, "line-backgrounds.last-good.json"),
     lineBackgroundsBackupsDir: path.join(dir, "backups", "line-backgrounds"),
+    subtaskDetailsPath: path.join(dir, "subtask-details.json"),
+    subtaskDetailsLastGoodPath: path.join(dir, "subtask-details.last-good.json"),
+    subtaskDetailsBackupsDir: path.join(dir, "backups", "subtask-details"),
+    subtaskDetailsSnapshotsDir: path.join(
+      dir,
+      "backups",
+      "subtask-details",
+      "snapshots",
+    ),
     lockPath: path.join(dir, ".planner.lock"),
     backupsDir: path.join(dir, "backups"),
     snapshotsDir: path.join(dir, "backups", "snapshots"),
@@ -94,7 +111,11 @@ function emptyLineBackgroundsEnvelope(): LineBackgroundsEnvelope {
   return { schemaVersion: 1, revision: 0, updatedAt: "", backgrounds: {} };
 }
 
-function normalizeBackgroundsMap(raw: Record<string, unknown>): Record<string, string> {
+function emptySubtaskDetailsEnvelope(): SubtaskDetailsEnvelope {
+  return { schemaVersion: 1, revision: 0, updatedAt: "", details: {} };
+}
+
+function normalizeStringMap(raw: Record<string, unknown>): Record<string, string> {
   const entries: Array<[string, string]> = [];
   for (const [k, v] of Object.entries(raw)) {
     if (k.trim() && typeof v === "string") {
@@ -131,7 +152,39 @@ function parseLineBackgroundsText(raw: string): LineBackgroundsEnvelope | null {
       schemaVersion: 1,
       revision: obj.revision,
       updatedAt: obj.updatedAt,
-      backgrounds: normalizeBackgroundsMap(obj.backgrounds as Record<string, unknown>),
+      backgrounds: normalizeStringMap(obj.backgrounds as Record<string, unknown>),
+    };
+  } catch {
+    return null;
+  }
+}
+
+function parseSubtaskDetailsText(raw: string): SubtaskDetailsEnvelope | null {
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
+    const obj = parsed as Record<string, unknown>;
+    if (obj.schemaVersion !== 1) return null;
+    if (
+      typeof obj.revision !== "number" ||
+      !Number.isInteger(obj.revision) ||
+      obj.revision < 0
+    ) {
+      return null;
+    }
+    if (typeof obj.updatedAt !== "string") return null;
+    if (
+      !obj.details ||
+      typeof obj.details !== "object" ||
+      Array.isArray(obj.details)
+    ) {
+      return null;
+    }
+    return {
+      schemaVersion: 1,
+      revision: obj.revision,
+      updatedAt: obj.updatedAt,
+      details: normalizeStringMap(obj.details as Record<string, unknown>),
     };
   } catch {
     return null;
@@ -151,11 +204,25 @@ async function readLineBackgroundsUnlocked(
   return emptyLineBackgroundsEnvelope();
 }
 
+async function readSubtaskDetailsUnlocked(
+  filePath: string,
+): Promise<SubtaskDetailsEnvelope> {
+  const { subtaskDetailsPath, subtaskDetailsLastGoodPath } = storePaths(filePath);
+  for (const candidate of [subtaskDetailsPath, subtaskDetailsLastGoodPath]) {
+    const raw = await fs.readFile(candidate, "utf8").catch(() => null);
+    if (raw === null) continue;
+    const parsed = parseSubtaskDetailsText(raw);
+    if (parsed) return parsed;
+  }
+  return emptySubtaskDetailsEnvelope();
+}
+
 /**
  * 主 planner.json 与 Orca 插件共享并严格校验 SHA-256；
- * 写入主文件时仅保留四项基础字段，避免旧版/未改动的 Orca 插件校验失败或丢弃项目背景。
+ * 写入主文件时仅保留基础字段（不含 line.background 与 subtask.detail），
+ * 避免旧版/未改动的 Orca 插件校验失败或丢弃侧车扩展字段。
  */
-function stripLineBackgroundsForMainStore(data: PlannerData): PlannerData {
+function stripSidecarFieldsForMainStore(data: PlannerData): PlannerData {
   return {
     version: 1,
     lines: data.lines.map((l) => ({
@@ -164,13 +231,27 @@ function stripLineBackgroundsForMainStore(data: PlannerData): PlannerData {
       color: l.color,
       lead: l.lead,
     })),
-    tasks: data.tasks,
+    tasks: data.tasks.map((t) => ({
+      id: t.id,
+      lineId: t.lineId,
+      title: t.title,
+      owner: t.owner,
+      start: t.start,
+      end: t.end,
+      subtasks: t.subtasks.map((s) => ({
+        id: s.id,
+        title: s.title,
+        done: s.done,
+      })),
+      manualStatus: t.manualStatus,
+    })),
   };
 }
 
-function hydrateLineBackgrounds(
+function hydrateSidecarFields(
   data: PlannerData,
   backgrounds: Record<string, string>,
+  subtaskDetails: Record<string, string>,
 ): PlannerData {
   return {
     version: 1,
@@ -180,7 +261,16 @@ function hydrateLineBackgrounds(
         ? { id: l.id, name: l.name, color: l.color, lead: l.lead, background: bg }
         : { id: l.id, name: l.name, color: l.color, lead: l.lead };
     }),
-    tasks: data.tasks,
+    tasks: data.tasks.map((t) => ({
+      ...t,
+      subtasks: t.subtasks.map((s) => {
+        const detail =
+          s.detail?.trim() || subtaskDetails[`${t.id}:${s.id}`]?.trim() || "";
+        return detail
+          ? { id: s.id, title: s.title, done: s.done, detail }
+          : { id: s.id, title: s.title, done: s.done };
+      }),
+    })),
   };
 }
 
@@ -194,7 +284,19 @@ function extractLineBackgrounds(data: PlannerData): Record<string, string> {
   return Object.fromEntries(entries);
 }
 
-function areBackgroundMapsEqual(
+function extractSubtaskDetails(data: PlannerData): Record<string, string> {
+  const entries: Array<[string, string]> = [];
+  for (const t of data.tasks) {
+    for (const s of t.subtasks) {
+      const detail = s.detail?.trim() ?? "";
+      if (detail) entries.push([`${t.id}:${s.id}`, detail]);
+    }
+  }
+  entries.sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
+  return Object.fromEntries(entries);
+}
+
+function areStringMapsEqual(
   a: Record<string, string>,
   b: Record<string, string>,
 ): boolean {
@@ -210,8 +312,9 @@ function areBackgroundMapsEqual(
 function hydrateEnvelope(
   envelope: PlannerEnvelope,
   backgrounds: Record<string, string>,
+  subtaskDetails: Record<string, string>,
 ): PlannerEnvelope {
-  const hydrated = hydrateLineBackgrounds(envelope.data, backgrounds);
+  const hydrated = hydrateSidecarFields(envelope.data, backgrounds, subtaskDetails);
   return {
     ...envelope,
     checksum: computeChecksum(hydrated),
@@ -494,7 +597,12 @@ async function countBackups(filePath: string): Promise<{ backupCount: number; sn
 async function readStoreUnlocked(
   filePath: string,
   options: { quarantineOnCorrupt: boolean },
-): Promise<Omit<ReadStoreResult, "backgroundsRevision"> & { mainExisted: boolean; mainWasCorrupt: boolean }> {
+): Promise<
+  Omit<ReadStoreResult, "backgroundsRevision" | "subtaskDetailsRevision"> & {
+    mainExisted: boolean;
+    mainWasCorrupt: boolean;
+  }
+> {
   const { mainPath } = storePaths(filePath);
   const counts = await countBackups(filePath);
 
@@ -578,16 +686,22 @@ function sanitizeLabel(label: string): string {
 export async function readPlannerStore(
   filePath = getDefaultDataFilePath(),
 ): Promise<ReadStoreResult> {
-  const [res, bgStore] = await Promise.all([
+  const [res, bgStore, subDetailsStore] = await Promise.all([
     readStoreUnlocked(filePath, { quarantineOnCorrupt: true }),
     readLineBackgroundsUnlocked(filePath),
+    readSubtaskDetailsUnlocked(filePath),
   ]);
   return {
-    envelope: hydrateEnvelope(res.envelope, bgStore.backgrounds),
+    envelope: hydrateEnvelope(
+      res.envelope,
+      bgStore.backgrounds,
+      subDetailsStore.details,
+    ),
     filePath: res.filePath,
     backupCount: res.backupCount,
     snapshotCount: res.snapshotCount,
     backgroundsRevision: bgStore.revision,
+    subtaskDetailsRevision: subDetailsStore.revision,
     recoveredFromBackup: res.recoveredFromBackup,
   };
 }
@@ -598,14 +712,16 @@ export async function mutatePlannerStore(
 ): Promise<ReadStoreResult & { createdId?: string }> {
   return withFileLock(filePath, async () => {
     const paths = storePaths(filePath);
-    const [current, currentBg] = await Promise.all([
+    const [current, currentBg, currentSubDetails] = await Promise.all([
       readStoreUnlocked(filePath, { quarantineOnCorrupt: true }),
       readLineBackgroundsUnlocked(filePath),
+      readSubtaskDetailsUnlocked(filePath),
     ]);
 
-    const currentHydrated = hydrateLineBackgrounds(
+    const currentHydrated = hydrateSidecarFields(
       current.envelope.data,
       currentBg.backgrounds,
+      currentSubDetails.details,
     );
 
     const { next, changed, createdId } = applyPlannerOperation(
@@ -617,11 +733,16 @@ export async function mutatePlannerStore(
     const shouldHealMain = !changed && current.recoveredFromBackup !== undefined;
     if (!changed && !shouldHealMain) {
       return {
-        envelope: hydrateEnvelope(current.envelope, currentBg.backgrounds),
+        envelope: hydrateEnvelope(
+          current.envelope,
+          currentBg.backgrounds,
+          currentSubDetails.details,
+        ),
         filePath: current.filePath,
         backupCount: current.backupCount,
         snapshotCount: current.snapshotCount,
         backgroundsRevision: currentBg.revision,
+        subtaskDetailsRevision: currentSubDetails.revision,
         recoveredFromBackup: current.recoveredFromBackup,
         createdId,
       };
@@ -632,14 +753,20 @@ export async function mutatePlannerStore(
       throw new Error(`写入前校验失败，已中止保存: ${validated.error}`);
     }
 
-    const nextMainData = stripLineBackgroundsForMainStore(validated.data);
-    const currentMainClean = stripLineBackgroundsForMainStore(current.envelope.data);
+    const nextMainData = stripSidecarFieldsForMainStore(validated.data);
+    const currentMainClean = stripSidecarFieldsForMainStore(current.envelope.data);
     const mainChanged =
       JSON.stringify(currentMainClean) !== JSON.stringify(nextMainData) ||
       JSON.stringify(current.envelope.data) !== JSON.stringify(nextMainData);
 
     const nextBgMap = extractLineBackgrounds(validated.data);
-    const bgChanged = !areBackgroundMapsEqual(currentBg.backgrounds, nextBgMap);
+    const bgChanged = !areStringMapsEqual(currentBg.backgrounds, nextBgMap);
+
+    const nextSubDetailsMap = extractSubtaskDetails(validated.data);
+    const subDetailsChanged = !areStringMapsEqual(
+      currentSubDetails.details,
+      nextSubDetailsMap,
+    );
 
     const hadContent =
       current.envelope.data.lines.length > 0 || current.envelope.data.tasks.length > 0;
@@ -703,12 +830,49 @@ export async function mutatePlannerStore(
       await atomicWriteJson(paths.lineBackgroundsLastGoodPath, finalBgEnvelope);
     }
 
+    let finalSubDetailsEnvelope = currentSubDetails;
+    if (subDetailsChanged) {
+      if (Object.keys(currentSubDetails.details).length > 0) {
+        if (operation.op === "clearAll") {
+          const snapFile = path.join(
+            paths.subtaskDetailsSnapshotsDir,
+            `subtask-details-${ts}-rev${currentSubDetails.revision}-before-clear.json`,
+          );
+          await atomicWriteJson(snapFile, currentSubDetails);
+        } else {
+          const rollingFile = path.join(
+            paths.subtaskDetailsBackupsDir,
+            `subtask-details-${ts}-rev${currentSubDetails.revision}.json`,
+          );
+          await atomicWriteJson(rollingFile, currentSubDetails);
+          await pruneRollingBackups(paths.subtaskDetailsBackupsDir);
+        }
+      }
+
+      finalSubDetailsEnvelope = {
+        schemaVersion: 1,
+        revision: currentSubDetails.revision + 1,
+        updatedAt: new Date().toISOString(),
+        details: nextSubDetailsMap,
+      };
+      await atomicWriteJson(paths.subtaskDetailsPath, finalSubDetailsEnvelope);
+      await atomicWriteJson(
+        paths.subtaskDetailsLastGoodPath,
+        finalSubDetailsEnvelope,
+      );
+    }
+
     const counts = await countBackups(filePath);
     return {
-      envelope: hydrateEnvelope(finalMainEnvelope, finalBgEnvelope.backgrounds),
+      envelope: hydrateEnvelope(
+        finalMainEnvelope,
+        finalBgEnvelope.backgrounds,
+        finalSubDetailsEnvelope.details,
+      ),
       filePath: paths.mainPath,
       ...counts,
       backgroundsRevision: finalBgEnvelope.revision,
+      subtaskDetailsRevision: finalSubDetailsEnvelope.revision,
       createdId,
     };
   });

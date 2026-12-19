@@ -260,13 +260,21 @@ export const agentDispatchActions = {
 
   async focus(
     record: AgentDispatchRecord,
-  ): Promise<{ ok: boolean; error?: string }> {
+  ): Promise<{
+    ok: boolean;
+    method?: "terminal" | "worktree" | "window";
+    windowRaised?: boolean;
+    note?: string;
+    error?: string;
+  }> {
     try {
       const res = await fetch("/api/orca/focus", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           handle: record.handle,
+          orcaSessionId: record.orcaSessionId,
+          paneKey: record.paneKey,
           worktreeId: record.worktreeId,
           projectPath: record.projectPath,
           surface: record.surface,
@@ -274,7 +282,13 @@ export const agentDispatchActions = {
         cache: "no-store",
       });
       const payload = (await res.json().catch(() => null)) as
-        | { ok?: boolean; error?: string }
+        | {
+            ok?: boolean;
+            method?: "terminal" | "worktree" | "window";
+            windowRaised?: boolean;
+            note?: string;
+            error?: string;
+          }
         | null;
       if (!res.ok || !payload?.ok) {
         return {
@@ -282,7 +296,12 @@ export const agentDispatchActions = {
           error: payload?.error ?? `跳转 Orca 失败 (${res.status})`,
         };
       }
-      return { ok: true };
+      return {
+        ok: true,
+        method: payload.method,
+        windowRaised: payload.windowRaised,
+        ...(payload.note ? { note: payload.note } : {}),
+      };
     } catch (err) {
       return {
         ok: false,
